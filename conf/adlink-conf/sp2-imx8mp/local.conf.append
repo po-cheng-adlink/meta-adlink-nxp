@@ -40,3 +40,14 @@ BBMASK += "linux-intel_%.bbappend"
 
 # $(openssl passwd weston) => $1$PAjrvG0E$VH8TFeap2kju8uUL1wPxH0
 EXTRA_USERS_PARAMS:append = " groupadd -r wayland; useradd -m -s /bin/bash weston; usermod -a -G video,render,wayland,input,root,sudo,dialout,tty,disk,plugdev -p '\$1\$PAjrvG0E\$VH8TFeap2kju8uUL1wPxH0' weston;"
+
+BBMASK += "\
+demo-experience-imx-smart-fitness.bbappend \
+demo-experience-imx-voiceui-smart-kitchen.bbappend \
+demo-experience-msgq-player.bbappend \
+demo-experience-smart-kitchen.bbappend \
+demo-experience-voice-player.bbappend \
+demo-experience-voiceui-player.bbappend \
+nnstreamer-examples.bbappend \
+"
+

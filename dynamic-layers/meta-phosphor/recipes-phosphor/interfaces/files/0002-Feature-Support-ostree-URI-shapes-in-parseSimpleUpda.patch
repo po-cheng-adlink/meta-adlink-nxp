@@ -1,0 +1,249 @@
+From e67ef1ff5aeddf80302e979b844da200f9a491a3 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Tue, 15 Dec 2026 11:12:16 +0800
+Subject: [PATCH 2/4] Feature: Support ostree URI shapes in
+ parseSimpleUpdateUrl
+
+- TransferProtocol "OEM" prefixes ostree://
+- Compound scheme oem+ostree:// normalized to ostree:// after parse; equivalent to TransferProtocol OEM + ostree:// URI
+- ostree scheme validation (unconditional): non-empty host, empty path defaults to /, grammar /, /branch, /branch/<hex64>
+- Helpers isOstreeCommitHex64/splitUrlPathSegments; std::string direct-init for boost 1.84 pct_string_view
+- Unit tests ParseOstreePositive/Negative
+
+Assisted-by: swift-qwen4-35b-1M-tier2
+---
+ redfish-core/lib/update_service.hpp           |  68 +++++++++++-
+ test/redfish-core/lib/update_service_test.cpp | 102 ++++++++++++++++++
+ 2 files changed, 169 insertions(+), 1 deletion(-)
+
+diff --git a/redfish-core/lib/update_service.hpp b/redfish-core/lib/update_service.hpp
+index 27acea20..7efe4426 100644
+--- a/redfish-core/lib/update_service.hpp
++++ b/redfish-core/lib/update_service.hpp
+@@ -41,7 +41,9 @@
+ #include <sdbusplus/bus/match.hpp>
+ #include <sdbusplus/unpack_properties.hpp>
+ 
++#include <algorithm>
+ #include <array>
++#include <cctype>
+ #include <cstddef>
+ #include <filesystem>
+ #include <functional>
+@@ -483,6 +485,35 @@ inline void monitorForSoftwareAvailable(
+         std::bind_front(afterUpdateErrorMatcher, asyncResp, url));
+ }
+ 
++// OSTree commit ids are 64 hex characters (sha256)
++inline bool isOstreeCommitHex64(std::string_view value)
++{
++    return value.size() == 64 && std::ranges::all_of(value, [](char c) {
++               return std::isxdigit(static_cast<unsigned char>(c)) != 0;
++           });
++}
++
++// Split a URL path into non-empty segments
++inline std::vector<std::string_view> splitUrlPathSegments(std::string_view path)
++{
++    std::vector<std::string_view> segments;
++    size_t start = 0;
++    while (start < path.size())
++    {
++        size_t end = path.find('/', start);
++        if (end == std::string_view::npos)
++        {
++            end = path.size();
++        }
++        if (end != start)
++        {
++            segments.emplace_back(path.substr(start, end - start));
++        }
++        start = end + 1;
++    }
++    return segments;
++}
++
+ inline std::optional<boost::urls::url>
+     parseSimpleUpdateUrl(std::string imageURI,
+                          std::optional<std::string> transferProtocol,
+@@ -502,7 +533,7 @@ inline std::optional<boost::urls::url>
+                 res, imageURI, "ImageURI", "UpdateService.SimpleUpdate");
+             return std::nullopt;
+         }
+-        // OpenBMC currently only supports TFTP or HTTPS
++        // OpenBMC supports TFTP, HTTPS and (with redfish-ostree-update) OEM
+         if (*transferProtocol == "TFTP")
+         {
+             imageURI = "tftp://" + imageURI;
+@@ -511,6 +542,10 @@ inline std::optional<boost::urls::url>
+         {
+             imageURI = "https://" + imageURI;
+         }
++        else if (*transferProtocol == "OEM")
++        {
++            imageURI = "ostree://" + imageURI;
++        }
+         else
+         {
+             messages::actionParameterNotSupported(res, "TransferProtocol",
+@@ -532,6 +567,13 @@ inline std::optional<boost::urls::url>
+     }
+     url->normalize();
+ 
++    // {"ImageURI":"oem+ostree://..."} is equivalent to
++    // {"TransferProtocol":"OEM","ImageURI":"ostree://..."}
++    if (url->scheme() == "oem+ostree")
++    {
++        url->set_scheme("ostree"); // override scheme
++    }
++
+     if (url->scheme() == "tftp")
+     {
+         if (url->encoded_path().size() < 2)
+@@ -549,6 +591,30 @@ inline std::optional<boost::urls::url>
+             url->set_encoded_path("/");
+         }
+     }
++    else if (url->scheme() == "ostree")
++    {
++        if (url->encoded_host_and_port().empty())
++        {
++            messages::actionParameterValueTypeError(res, imageURI, "ImageURI",
++                                                    "UpdateService.SimpleUpdate");
++            return std::nullopt;
++        }
++        // Empty paths default to "/"
++        if (url->encoded_path().empty())
++        {
++            url->set_encoded_path("/");
++        }
++        // Path grammar: "/", "/<branch>", or "/<branch>/<commit64>"
++        std::string path(url->encoded_path());
++        std::vector<std::string_view> segments = splitUrlPathSegments(path);
++        if (segments.size() > 2 ||
++            (segments.size() == 2 && !isOstreeCommitHex64(segments[1])))
++        {
++            messages::actionParameterValueTypeError(res, imageURI, "ImageURI",
++                                                    "UpdateService.SimpleUpdate");
++            return std::nullopt;
++        }
++    }
+     else
+     {
+         messages::actionParameterNotSupported(res, "ImageURI", imageURI);
+diff --git a/test/redfish-core/lib/update_service_test.cpp b/test/redfish-core/lib/update_service_test.cpp
+index 3e013e3c..16d1c87d 100644
+--- a/test/redfish-core/lib/update_service_test.cpp
++++ b/test/redfish-core/lib/update_service_test.cpp
+@@ -127,6 +127,108 @@ TEST(UpdateService, ParseHTTPSPostitive)
+     }
+ }
+ 
++TEST(UpdateService, ParseOstreePositive)
++{
++    constexpr const char* commit =
++        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++    crow::Response res;
++    {
++        // Scheme on URL, host only
++        std::optional<boost::urls::url> ret =
++            parseSimpleUpdateUrl("ostree://1.1.1.1/", std::nullopt, res);
++        ASSERT_TRUE(ret);
++        if (!ret)
++        {
++            return;
++        }
++        EXPECT_EQ(ret->encoded_host_and_port(), "1.1.1.1");
++        EXPECT_EQ(ret->scheme(), "ostree");
++    }
++    {
++        // Empty path defaults to "/"
++        std::optional<boost::urls::url> ret =
++            parseSimpleUpdateUrl("ostree://1.1.1.1", std::nullopt, res);
++        ASSERT_TRUE(ret);
++        if (!ret)
++        {
++            return;
++        }
++        EXPECT_EQ(ret->encoded_path(), "/");
++    }
++    {
++        // Branch override
++        std::optional<boost::urls::url> ret = parseSimpleUpdateUrl(
++            "ostree://1.1.1.1/lec-imx95-base", std::nullopt, res);
++        ASSERT_TRUE(ret);
++        if (!ret)
++        {
++            return;
++        }
++        EXPECT_EQ(ret->encoded_path(), "/lec-imx95-base");
++    }
++    {
++        // Commit-pinned deploy
++        std::optional<boost::urls::url> ret = parseSimpleUpdateUrl(
++            std::string("ostree://1.1.1.1/lec-imx95-base/") + commit,
++            std::nullopt, res);
++        ASSERT_TRUE(ret);
++    }
++    {
++        // OEM protocol prefixes bare host (parse unconditional)
++        std::optional<boost::urls::url> ret =
++            parseSimpleUpdateUrl("1.1.1.1/", "OEM", res);
++        ASSERT_TRUE(ret);
++        if (!ret)
++        {
++            return;
++        }
++        EXPECT_EQ(ret->scheme(), "ostree");
++    }
++    {
++        // OEM protocol with full ostree URI
++        std::optional<boost::urls::url> ret = parseSimpleUpdateUrl(
++            "ostree://1.1.1.1/", "OEM", res);
++        ASSERT_TRUE(ret);
++    }
++    {
++        // Compound scheme normalizes to ostree
++        std::optional<boost::urls::url> ret = parseSimpleUpdateUrl(
++            std::string("oem+ostree://1.1.1.1/lec-imx95-base/") + commit,
++            std::nullopt, res);
++        ASSERT_TRUE(ret);
++        if (!ret)
++        {
++            return;
++        }
++        EXPECT_EQ(ret->scheme(), "ostree");
++    }
++}
++
++TEST(UpdateService, ParseOstreeNegative)
++{
++    constexpr const char* commit =
++        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++    crow::Response res;
++    // Three path segments
++    ASSERT_EQ(parseSimpleUpdateUrl("ostree://1.1.1.1/a/b/c", std::nullopt, res),
++              std::nullopt);
++    // Non-hex commit
++    ASSERT_EQ(parseSimpleUpdateUrl("ostree://1.1.1.1/branch/nothex",
++                                   std::nullopt, res),
++              std::nullopt);
++    // Commit too short (63 hex chars)
++    ASSERT_EQ(parseSimpleUpdateUrl(
++                  std::string("ostree://1.1.1.1/branch/") +
++                      std::string(commit).substr(0, 63),
++                  std::nullopt, res),
++              std::nullopt);
++    // Empty host
++    ASSERT_EQ(parseSimpleUpdateUrl("ostree://", std::nullopt, res),
++              std::nullopt);
++    // Leading slash rejected regardless of protocol
++    ASSERT_EQ(parseSimpleUpdateUrl("/path", "OEM", res), std::nullopt);
++}
++
+ TEST(UpdateService, ParseTFTPNegative)
+ {
+     crow::Response res;
+-- 
+2.34.1
+

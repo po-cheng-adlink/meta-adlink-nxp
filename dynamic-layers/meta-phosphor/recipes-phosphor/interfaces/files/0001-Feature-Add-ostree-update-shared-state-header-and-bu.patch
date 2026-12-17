@@ -1,0 +1,114 @@
+From 80cfa2ab22dfd3767098a6a3de09921f1655dc7c Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Tue, 15 Dec 2026 10:55:26 +0800
+Subject: [PATCH 1/4] Feature: Add ostree update shared state header and build
+ option
+
+- P0: new redfish-core/include/update_service_state.hpp with inline fwUpdateInProgress; update_service.hpp drops the static definition and includes it (shared with managers.hpp for Manager.Reset gating)
+- P1: meson feature option redfish-ostree-update (disabled) registered in config/meson.build feature_options -> BMCWEB_REDFISH_OSTREE_UPDATE
+- Verified: meson option parsing in both flag states, generation-loop macro mapping (false/true), two-TU inline linkage test, single definition repo-wide; full build/test blocked locally (no gcc-13/libsystemd-dev/libpam-dev, no root)
+
+Assisted-by: swift-qwen4-35b-1M-tier2
+---
+ config/meson.build                            | 14 ++++++++++++--
+ meson.options                                 |  8 ++++++++
+ redfish-core/include/update_service_state.hpp | 13 +++++++++++++
+ redfish-core/lib/update_service.hpp           |  4 +---
+ 4 files changed, 34 insertions(+), 5 deletions(-)
+ create mode 100644 redfish-core/include/update_service_state.hpp
+
+diff --git a/config/meson.build b/config/meson.build
+index b500dee4..87c6b812 100644
+--- a/config/meson.build
++++ b/config/meson.build
+@@ -28,6 +28,7 @@ feature_options = [
+     'redfish-host-logger',
+     'redfish-new-powersubsystem-thermalsubsystem',
+     'redfish-oem-manager-fan-data',
++    'redfish-ostree-update',
+     'redfish-provisioning-feature',
+     'redfish-updateservice-use-dbus',
+     'redfish',
+@@ -66,8 +67,17 @@ foreach option_key : feature_options + string_options + int_options
+     elif int_options.contains(option_key)
+         int_options_string += 'constexpr const int         ' + option_key_config + ' = ' + opt.to_string() + ';\n'
+     else
+-        feature_options_string += 'constexpr const bool        ' + option_key_config + ' = ' + opt.allowed().to_string() + ';\n'
+-        opt = opt.allowed().to_string()
++        if option_key == 'insecure-tftp-update' and get_option('redfish-ostree-update').allowed()
++            # In an OSTree OTA build the insecure TFTP update path is
++            # unavailable: UpdateService.SimpleUpdate is owned by the
++            # ostree daemon protocol (OEM / ostree://).
++            message('redfish-ostree-update enabled: forcing insecure-tftp-update off')
++            feature_options_string += 'constexpr const bool        ' + option_key_config + ' = false;\n'
++            opt = 'false'
++        else
++            feature_options_string += 'constexpr const bool        ' + option_key_config + ' = ' + opt.allowed().to_string() + ';\n'
++            opt = opt.allowed().to_string()
++        endif
+     endif
+     summary(option_key, opt, section: 'Features')
+ endforeach
+diff --git a/meson.options b/meson.options
+index 205ce71c..6ca29a43 100644
+--- a/meson.options
++++ b/meson.options
+@@ -256,6 +256,14 @@ option(
+                     OemManager schema for more detail.''',
+ )
+ 
++option(
++    'redfish-ostree-update',
++    type: 'feature',
++    value: 'disabled',
++    description: '''Enable Redfish UpdateService SimpleUpdate delegation
++                    to an OSTree updater daemon over D-Bus.''',
++)
++
+ option(
+     'redfish-updateservice-use-dbus',
+     type: 'feature',
+diff --git a/redfish-core/include/update_service_state.hpp b/redfish-core/include/update_service_state.hpp
+new file mode 100644
+index 00000000..74b61536
+--- /dev/null
++++ b/redfish-core/include/update_service_state.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++
++namespace redfish
++{
++
++// Only allow one firmware update at a time. Shared between
++// update_service.hpp (update flow) and managers.hpp (Manager.Reset
++// gating) — an inline variable so both translation units see the
++// same object.
++// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
++inline bool fwUpdateInProgress = false;
++
++} // namespace redfish
+diff --git a/redfish-core/lib/update_service.hpp b/redfish-core/lib/update_service.hpp
+index 9a399aff..27acea20 100644
+--- a/redfish-core/lib/update_service.hpp
++++ b/redfish-core/lib/update_service.hpp
+@@ -27,6 +27,7 @@
+ #include "registries/privilege_registry.hpp"
+ #include "task.hpp"
+ #include "task_messages.hpp"
++#include "update_service_state.hpp"
+ #include "utils/collection.hpp"
+ #include "utils/dbus_utils.hpp"
+ #include "utils/json_utils.hpp"
+@@ -60,9 +61,6 @@ namespace redfish
+ static std::unique_ptr<sdbusplus::bus::match_t> fwUpdateMatcher;
+ // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+ static std::unique_ptr<sdbusplus::bus::match_t> fwUpdateErrorMatcher;
+-// Only allow one update at a time
+-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+-static bool fwUpdateInProgress = false;
+ // Timer for software available
+ // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+ static std::unique_ptr<boost::asio::steady_timer> fwAvailableTimer;
+-- 
+2.34.1
+

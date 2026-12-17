@@ -1,0 +1,97 @@
+From d8050720455db767731b28c5abc6a802dacfdf57 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Tue, 15 Dec 2026 11:26:59 +0800
+Subject: [PATCH 4/4] Feature: Gate Manager.Reset on firmware updates and
+ reboot immediately
+
+- Manager.Reset: fwUpdateInProgress -> 409 + ResourceInConflict message
+- GracefulRestart responds 200 immediately
+---
+ redfish-core/include/error_messages.hpp | 11 +++++++++++
+ redfish-core/lib/managers.hpp           | 10 ++++++++++
+ redfish-core/src/error_messages.cpp     | 19 +++++++++++++++++++
+ 3 files changed, 40 insertions(+)
+
+diff --git a/redfish-core/include/error_messages.hpp b/redfish-core/include/error_messages.hpp
+index 64ce9cbe..3373aab5 100644
+--- a/redfish-core/include/error_messages.hpp
++++ b/redfish-core/include/error_messages.hpp
+@@ -53,6 +53,17 @@ nlohmann::json resourceInUse();
+ 
+ void resourceInUse(crow::Response& res);
+ 
++/**
++ * @brief Formats ResourceInUse message into JSON
++ * Message body: "The change to the requested resource failed because the
++ * resource is in use or in transition."
++ *
++ *
++ * @returns Message ResourceInUse formatted to JSON */
++nlohmann::json resourceInConflict();
++
++void resourceInConflict(crow::Response& res);
++
+ /**
+  * @brief Formats MalformedJSON message into JSON
+  * Message body: "The request body submitted was malformed JSON and could not be
+diff --git a/redfish-core/lib/managers.hpp b/redfish-core/lib/managers.hpp
+index f0a4e0ab..3706dee9 100644
+--- a/redfish-core/lib/managers.hpp
++++ b/redfish-core/lib/managers.hpp
+@@ -22,6 +22,7 @@
+ #include "query.hpp"
+ #include "redfish_util.hpp"
+ #include "registries/privilege_registry.hpp"
++#include "update_service_state.hpp"
+ #include "utils/dbus_utils.hpp"
+ #include "utils/json_utils.hpp"
+ #include "utils/sw_utils.hpp"
+@@ -144,6 +145,15 @@ inline void requestRoutesManagerResetAction(App& app)
+             return;
+         }
+ 
++        // One operation at a time: no restart while a firmware update is
++        // running (otherwise a restart could boot an unprepared
++        // deployment).
++        if (fwUpdateInProgress)
++        {
++            messages::resourceInConflict(asyncResp->res);
++            return;
++        }
++
+         if (resetType == "GracefulRestart")
+         {
+             BMCWEB_LOG_DEBUG("Proceeding with {}", resetType);
+diff --git a/redfish-core/src/error_messages.cpp b/redfish-core/src/error_messages.cpp
+index 205da966..87deb04b 100644
+--- a/redfish-core/src/error_messages.cpp
++++ b/redfish-core/src/error_messages.cpp
+@@ -181,6 +181,25 @@ void resourceInUse(crow::Response& res)
+     addMessageToErrorJson(res.jsonValue, resourceInUse());
+ }
+ 
++/**
++ * @internal
++ * @brief Formats ResourceInUse message into JSON
++ *
++ * See header file for more information
++ * @endinternal
++ */
++nlohmann::json resourceInConflict()
++{
++    return getLog(redfish::registries::base::Index::resourceInUse, {});
++}
++
++void resourceInConflict(crow::Response& res)
++{
++    /* Error Code: 409 - Conflict */
++    res.result(boost::beast::http::status::conflict);
++    addMessageToErrorJson(res.jsonValue, resourceInConflict());
++}
++
+ /**
+  * @internal
+  * @brief Formats MalformedJSON message into JSON
+-- 
+2.34.1
+

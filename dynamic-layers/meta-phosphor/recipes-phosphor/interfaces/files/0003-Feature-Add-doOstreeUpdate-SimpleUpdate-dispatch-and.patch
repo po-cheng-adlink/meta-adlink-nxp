@@ -1,0 +1,125 @@
+From 07361542af8d26181504d6e70084c4eb6a939da7 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Tue, 15 Dec 2026 11:14:54 +0800
+Subject: [PATCH 3/4] Feature: Add doOstreeUpdate SimpleUpdate dispatch and OEM
+ advertisement
+
+- doOstreeUpdate beside doTftpUpdate: monitorForSoftwareAvailable(600 s), interim success, StartOstreeUpdate(uri, branch, commit) over D-Bus with empty-string defaults; ec -> cleanUp(); flag-off stub returns actionParameterNotSupported
+- SimpleUpdate dispatches ostree scheme after tftp/https
+- GET UpdateService advertises TransferProtocolType OEM under BMCWEB_REDFISH_OSTREE_UPDATE
+
+Assisted-by: swift-qwen4-35b-1M-tier2
+---
+ redfish-core/lib/update_service.hpp | 78 ++++++++++++++++++++++++++++-
+ 1 file changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/redfish-core/lib/update_service.hpp b/redfish-core/lib/update_service.hpp
+index 7efe4426..795cbe5b 100644
+--- a/redfish-core/lib/update_service.hpp
++++ b/redfish-core/lib/update_service.hpp
+@@ -693,6 +693,72 @@ inline void doTftpUpdate(const crow::Request& req,
+         "DownloadViaTFTP", path, host);
+ }
+ 
++inline void doOstreeUpdate(const crow::Request& req,
++                          const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
++                          const boost::urls::url_view_base& url)
++{
++    if constexpr (BMCWEB_REDFISH_OSTREE_UPDATE)
++    {
++        // Path grammar was validated by parseSimpleUpdateUrl:
++        // "/", "/<branch>", or "/<branch>/<commit64>". Empty strings let
++        // the daemon fall back to its configured remote/branch and the
++        // branch tip.
++        std::string path(url.encoded_path());
++        std::vector<std::string_view> segments = splitUrlPathSegments(path);
++        std::string branch;
++        std::string commit;
++        if (!segments.empty())
++        {
++            branch = std::string(segments[0]);
++        }
++        if (segments.size() == 2)
++        {
++            commit = std::string(segments[1]);
++        }
++        const std::string uri(url.buffer());
++        BMCWEB_LOG_DEBUG("Ostree update: {} branch: {} commit: {}", uri,
++                         branch, commit);
++
++        // Setup callback for when new software detected
++        // Give the ostree daemon 10 minutes to produce a deployment
++        // object
++        monitorForSoftwareAvailable(
++            asyncResp, req,
++            "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
++            600);
++
++        // The daemon works asynchronously; return to caller as soon as
++        // the request has been started. The monitor callback will ensure
++        // the activate is started once the deployment object has been
++        // created.
++        redfish::messages::success(asyncResp->res);
++
++        // Call the ostree updater daemon
++        crow::connections::systemBus->async_method_call(
++            [](const boost::system::error_code& ec) {
++            if (ec)
++            {
++                cleanUp();
++                BMCWEB_LOG_DEBUG("error_code = {}", ec);
++                BMCWEB_LOG_DEBUG("error msg = {}", ec.message());
++            }
++            else
++            {
++                BMCWEB_LOG_DEBUG("Call to StartOstreeUpdate Success");
++            }
++        },
++            "xyz.openbmc_project.Software.Ostree", /* DBus Service Name */
++            "/xyz/openbmc_project/software/ostree", /* DBus Object Path */
++            "xyz.openbmc_project.Software.Ostree", /* DBus Interface Name */
++            "StartOstreeUpdate", uri, branch, commit);
++    }
++    else
++    {
++        messages::actionParameterNotSupported(asyncResp->res, "ImageURI",
++                                              url.buffer());
++    }
++}
++
+ inline void handleUpdateServiceSimpleUpdateAction(
+     crow::App& app, const crow::Request& req,
+     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
+@@ -734,6 +800,10 @@ inline void handleUpdateServiceSimpleUpdateAction(
+     {
+         doHttpsUpdate(asyncResp, *url);
+     }
++    else if (url->scheme() == "ostree")
++    {
++        doOstreeUpdate(req, asyncResp, *url);
++    }
+     else
+     {
+         messages::actionParameterNotSupported(asyncResp->res, "ImageURI",
+@@ -1252,11 +1322,17 @@ inline void
+     nlohmann::json::array_t allowed;
+     allowed.emplace_back(update_service::TransferProtocolType::HTTPS);
+ 
+-    if constexpr (BMCWEB_INSECURE_PUSH_STYLE_NOTIFICATION)
++    if constexpr (BMCWEB_INSECURE_PUSH_STYLE_NOTIFICATION &&
++                  !BMCWEB_REDFISH_OSTREE_UPDATE)
+     {
+         allowed.emplace_back(update_service::TransferProtocolType::TFTP);
+     }
+ 
++    if constexpr (BMCWEB_REDFISH_OSTREE_UPDATE)
++    {
++        allowed.emplace_back(update_service::TransferProtocolType::OEM);
++    }
++
+     updateSvcSimpleUpdate["TransferProtocol@Redfish.AllowableValues"] =
+         std::move(allowed);
+ 
+-- 
+2.34.1
+

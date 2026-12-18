@@ -1,0 +1,228 @@
+From eee6ba7d31f9e119f6fcb6016a93a2513086e228 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Wed, 16 Dec 2026 16:52:03 +0800
+Subject: [PATCH 6/9] redfish-ostree: Add startup recovery and associations
+
+- Derive running/pending deployments and boot env at startup.
+- Expose running Version/Activation and functional/updateable tuples.
+- Support initial staged state and use cached running commit for same-commit check.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_activation.cpp | 16 ++++++----
+ ostree_activation.hpp |  8 +++--
+ ostree_manager.cpp    | 74 +++++++++++++++++++++++++++++++++++++++----
+ ostree_manager.hpp    |  7 +++-
+ 4 files changed, 90 insertions(+), 15 deletions(-)
+
+diff --git a/ostree_activation.cpp b/ostree_activation.cpp
+index b3f7a0c..3cf17c0 100644
+--- a/ostree_activation.cpp
++++ b/ostree_activation.cpp
+@@ -41,12 +41,11 @@ softwareServer::Activation::Activations
+ 
+ OstreeActivation::OstreeActivation(
+     sdbusplus::bus_t& bus, const std::string& path,
+-    OnRequestedActive onRequestedActive) :
++    OnRequestedActive onRequestedActive, DeploymentState initialState) :
+     ActivationInherit(bus, path.c_str(), ActivationInherit::action::defer_emit),
+-    onRequestedActive(std::move(onRequestedActive))
++    onRequestedActive(std::move(onRequestedActive)), state(initialState)
+ {
+-    softwareServer::Activation::activation(
+-        softwareServer::Activation::Activations::Ready);
++    softwareServer::Activation::activation(toDbusActivation(initialState));
+     emit_object_added();
+ }
+ 
+@@ -107,7 +106,8 @@ OstreeActivationProgress::OstreeActivationProgress(sdbusplus::bus_t& bus,
+ 
+ OstreeDeployment::OstreeDeployment(
+     sdbusplus::bus_t& bus, const std::string& id, const std::string& commit,
+-    OstreeActivation::OnRequestedActive onRequestedActive) :
++    OstreeActivation::OnRequestedActive onRequestedActive,
++    DeploymentState initialState) :
+     id(id), commit(commit)
+ {
+     const std::string path = std::string(SOFTWARE_OBJPATH) + "/" + id;
+@@ -116,8 +116,12 @@ OstreeDeployment::OstreeDeployment(
+         "", std::vector<std::string>{},
+         phosphor::software::manager::eraseFunc{}, id);
+     progress = std::make_unique<OstreeActivationProgress>(bus, path);
++    if (initialState != DeploymentState::ready)
++    {
++        progress->progress(progressFor(initialState));
++    }
+     activation = std::make_unique<OstreeActivation>(
+-        bus, path, std::move(onRequestedActive));
++        bus, path, std::move(onRequestedActive), initialState);
+ }
+ 
+ const std::string& OstreeDeployment::getId() const noexcept
+diff --git a/ostree_activation.hpp b/ostree_activation.hpp
+index 1e4e15a..20cd2a8 100644
+--- a/ostree_activation.hpp
++++ b/ostree_activation.hpp
+@@ -43,9 +43,11 @@ class OstreeActivation : public ActivationInherit
+      *  @param[in] bus                - D-Bus bus object.
+      *  @param[in] path               - D-Bus object path.
+      *  @param[in] onRequestedActive  - Called on RequestedActivation=Active.
++     *  @param[in] initialState       - Initial deployment state.
+      */
+     OstreeActivation(sdbusplus::bus_t& bus, const std::string& path,
+-                     OnRequestedActive onRequestedActive);
++                     OnRequestedActive onRequestedActive,
++                     DeploymentState initialState = DeploymentState::ready);
+ 
+     /** @brief Overridden Activation property setter. */
+     Activations activation(Activations value) override;
+@@ -94,10 +96,12 @@ class OstreeDeployment
+      *  @param[in] id                 - Deployment object path id.
+      *  @param[in] commit             - OSTree commit id.
+      *  @param[in] onRequestedActive  - Called on RequestedActivation=Active.
++     *  @param[in] initialState       - Initial deployment state.
+      */
+     OstreeDeployment(sdbusplus::bus_t& bus, const std::string& id,
+                      const std::string& commit,
+-                     OstreeActivation::OnRequestedActive onRequestedActive);
++                     OstreeActivation::OnRequestedActive onRequestedActive,
++                     DeploymentState initialState = DeploymentState::ready);
+     ~OstreeDeployment() = default;
+ 
+     OstreeDeployment(const OstreeDeployment&) = delete;
+diff --git a/ostree_manager.cpp b/ostree_manager.cpp
+index 4ffcc54..864bf88 100644
+--- a/ostree_manager.cpp
++++ b/ostree_manager.cpp
+@@ -102,7 +102,71 @@ OstreeManager::OstreeManager(sdbusplus::asio::connection& bus,
+     controlInterface(bus, controlObjectPath, controlInterfaceName,
+                      controlVtable, this),
+     cmd(OSTREE_REMOTE, io), associationHost(bus, SOFTWARE_OBJPATH)
+-{}
++{
++    initializeFromSystem();
++}
++
++void OstreeManager::initializeFromSystem()
++{
++    const AdminStatusResult status = cmd.adminStatus();
++    if (status.rc != 0)
++    {
++        logInternalFailure("failed to read ostree status at startup");
++        return;
++    }
++    const BootEnvResult boot = cmd.readBootEnv();
++    if (boot.rc != 0)
++    {
++        logInternalFailure("failed to read boot environment at startup");
++    }
++
++    runningCommit = status.status.runningCommit;
++    if (!runningCommit.empty())
++    {
++        createRunningObject(runningCommit);
++        associationHost.add(FUNCTIONAL_FWD_ASSOCIATION,
++                            FUNCTIONAL_REV_ASSOCIATION,
++                            deploymentPath(runningCommit));
++        associationHost.add(UPDATEABLE_FWD_ASSOCIATION,
++                            UPDATEABLE_REV_ASSOCIATION,
++                            deploymentPath(runningCommit));
++    }
++
++    const std::string& pending = status.status.pendingCommit;
++    if (!pending.empty() && pending != runningCommit)
++    {
++        const std::string id = pending;
++        deployments.emplace(
++            id, std::make_unique<OstreeDeployment>(
++                    bus, id, pending,
++                    [this, id] {
++                        boost::asio::post(io, [this, id] {
++                            onDeploymentActivated(id);
++                        });
++                    },
++                    DeploymentState::staged));
++        addUpdateableAssociation(id);
++        busy = true;
++    }
++
++    const std::string armed = boot.state.upgradeAvailable ? "1" : "0";
++    info("OSTree startup: running={RUNNING} pending={PENDING} "
++         "armed={ARMED} bootcount={BOOTCOUNT}",
++        "RUNNING", runningCommit, "PENDING", pending, "ARMED", armed,
++        "BOOTCOUNT", boot.state.bootCount);
++}
++
++void OstreeManager::createRunningObject(const std::string& commit)
++{
++    const std::string path = deploymentPath(commit);
++    runningVersion = std::make_unique<phosphor::software::manager::Version>(
++        bus, path, commit, softwareServer::Version::VersionPurpose::BMC, "",
++        "", std::vector<std::string>{},
++        phosphor::software::manager::eraseFunc{}, commit);
++    runningActivation = std::make_unique<OstreeActivation>(
++        bus, path, OstreeActivation::OnRequestedActive{},
++        DeploymentState::active);
++}
+ 
+ void OstreeManager::handleStartOstreeUpdate(const std::string& uri,
+                                             const std::string& branch,
+@@ -239,11 +303,9 @@ void OstreeManager::onDeploymentActivated(const std::string& id)
+         return;
+     }
+ 
+-    const AdminStatusResult statusResult = cmd.adminStatus();
+-    if (statusResult.rc != 0 ||
+-        statusResult.status.runningCommit.empty())
++    if (runningCommit.empty())
+     {
+-        logInternalFailure("failed to read ostree deployment status");
++        logInternalFailure("running ostree commit unavailable");
+         removeUpdateableAssociation(id);
+         deployment->transitionTo(DeploymentState::failed);
+         removeDeployment(id);
+@@ -253,7 +315,7 @@ void OstreeManager::onDeploymentActivated(const std::string& id)
+         return;
+     }
+ 
+-    if (activeUpdate->resolvedCommit == statusResult.status.runningCommit)
++    if (activeUpdate->resolvedCommit == runningCommit)
+     {
+         deployment->transitionTo(DeploymentState::active);
+         removeUpdateableAssociation(id);
+diff --git a/ostree_manager.hpp b/ostree_manager.hpp
+index 0321f12..89b63cf 100644
+--- a/ostree_manager.hpp
++++ b/ostree_manager.hpp
+@@ -61,7 +61,7 @@ class OstreeAssociationHost : public AssociationDefinitionsInherit
+ class OstreeManager
+ {
+   public:
+-    /** @brief Constructs OstreeManager.
++    /** @brief Constructs OstreeManager and derives startup state.
+      *
+      *  @param[in] bus - D-Bus bus object.
+      *  @param[in] io  - io_context used for async work.
+@@ -87,6 +87,8 @@ class OstreeManager
+         std::string resolvedCommit;
+     };
+ 
++    void initializeFromSystem();
++    void createRunningObject(const std::string& commit);
+     void resolvePendingRequest();
+     void handleResolveResult(CommandResult result, std::string resolvedCommit);
+     void onDeploymentActivated(const std::string& id);
+@@ -109,6 +111,9 @@ class OstreeManager
+     sdbusplus::server::interface_t controlInterface;
+     OstreeCmd cmd;
+     OstreeAssociationHost associationHost;
++    std::unique_ptr<phosphor::software::manager::Version> runningVersion;
++    std::unique_ptr<OstreeActivation> runningActivation;
++    std::string runningCommit;
+     bool busy = false;
+     std::unordered_map<std::string, std::unique_ptr<OstreeDeployment>>
+         deployments;
+-- 
+2.34.1
+

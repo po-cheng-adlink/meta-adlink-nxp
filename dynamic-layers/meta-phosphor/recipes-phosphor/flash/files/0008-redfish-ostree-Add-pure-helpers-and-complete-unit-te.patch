@@ -1,0 +1,196 @@
+From fe0d92d3c22bef08eb5e8890205351e4db1969f2 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Thu, 17 Dec 2026 09:26:30 +0800
+Subject: [PATCH 8/9] redfish-ostree: Add pure helpers and complete unit tests
+
+- Add branch/commit selection and same-commit helpers.
+- Wire helpers into orchestration and target resolution.
+- Add validation, request, comparison, and default-fallback tests.
+- Test remote validation and config resolution/fallback cases.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_cmd.cpp        |   8 ++--
+ ostree_manager.cpp    |   2 +-
+ ostree_state.hpp      |  12 +++++
+ test/ostree_utest.cpp | 106 ++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 124 insertions(+), 4 deletions(-)
+
+diff --git a/ostree_cmd.cpp b/ostree_cmd.cpp
+index ecdf78e..643c4e5 100644
+--- a/ostree_cmd.cpp
++++ b/ostree_cmd.cpp
+@@ -266,14 +266,16 @@ void OstreeCmd::resolveTarget(const std::string& branch,
+     }
+ 
+     run({"ostree", "remote", "refs", remote},
+-        [onDone = std::move(onDone), branch](CommandResult result) mutable {
++        [onDone = std::move(onDone), branch,
++         commit](CommandResult result) mutable {
+             std::string tip =
+                 parseRemoteBranchTip(result.output, branch);
+-            if (result.rc == 0 && tip.empty())
++            std::string resolved = selectCommit(commit, tip);
++            if (result.rc == 0 && resolved.empty())
+             {
+                 result.rc = 1;
+             }
+-            onDone(std::move(result), std::move(tip));
++            onDone(std::move(result), std::move(resolved));
+         });
+ }
+ 
+diff --git a/ostree_manager.cpp b/ostree_manager.cpp
+index aae94c6..c8151e2 100644
+--- a/ostree_manager.cpp
++++ b/ostree_manager.cpp
+@@ -346,7 +346,7 @@ void OstreeManager::onDeploymentActivated(const std::string& id)
+         return;
+     }
+ 
+-    if (activeUpdate->resolvedCommit == runningCommit)
++    if (isSameCommit(activeUpdate->resolvedCommit, runningCommit))
+     {
+         deployment->transitionTo(DeploymentState::active);
+         removeUpdateableAssociation(id);
+diff --git a/ostree_state.hpp b/ostree_state.hpp
+index a5315e9..48c46b5 100644
+--- a/ostree_state.hpp
++++ b/ostree_state.hpp
+@@ -103,6 +103,18 @@ bool canTransition(DeploymentState from, DeploymentState to) noexcept;
+ /** @brief ActivationProgress value for a deployment state. */
+ uint8_t progressFor(DeploymentState state) noexcept;
+ 
++/** @brief Resolve the effective branch from request and config default. */
++std::string selectBranch(std::string_view requested,
++                         std::string_view configuredDefault);
++
++/** @brief Resolve the effective commit from request and branch tip. */
++std::string selectCommit(std::string_view requested,
++                         std::string_view branchTip);
++
++/** @brief Compare resolved and running commits for equality. */
++bool isSameCommit(std::string_view resolved,
++                  std::string_view running) noexcept;
++
+ } // namespace ostree
+ } // namespace software
+ } // namespace phosphor
+diff --git a/test/ostree_utest.cpp b/test/ostree_utest.cpp
+index dfa120a..3078365 100644
+--- a/test/ostree_utest.cpp
++++ b/test/ostree_utest.cpp
+@@ -115,3 +115,109 @@ TEST(OstreeState, ProgressMapping)
+     EXPECT_EQ(progressFor(DeploymentState::staged), 80);
+     EXPECT_EQ(progressFor(DeploymentState::active), 100);
+ }
++
++TEST(OstreeState, BranchValidation)
++{
++    EXPECT_TRUE(isValidBranch(""));
++    EXPECT_TRUE(isValidBranch("lec-imx95-base"));
++    EXPECT_TRUE(isValidBranch("branch.v1_x"));
++    EXPECT_TRUE(isValidBranch("A"));
++
++    EXPECT_FALSE(isValidBranch("/"));
++    EXPECT_FALSE(isValidBranch("a/b"));
++    EXPECT_FALSE(isValidBranch("-start"));
++    EXPECT_FALSE(isValidBranch(".start"));
++    EXPECT_FALSE(isValidBranch("_start"));
++    EXPECT_FALSE(isValidBranch("a b"));
++    EXPECT_FALSE(isValidBranch("a;b"));
++    EXPECT_FALSE(isValidBranch("a$b"));
++}
++
++TEST(OstreeState, RemoteValidation)
++{
++    EXPECT_TRUE(isValidRemoteName("adlink"));
++    EXPECT_TRUE(isValidRemoteName("remote_1.v2-x"));
++    EXPECT_FALSE(isValidRemoteName(""));
++    EXPECT_FALSE(isValidRemoteName("-start"));
++    EXPECT_FALSE(isValidRemoteName(".start"));
++    EXPECT_FALSE(isValidRemoteName("_start"));
++    EXPECT_FALSE(isValidRemoteName("a b"));
++    EXPECT_FALSE(isValidRemoteName("a;b"));
++    EXPECT_FALSE(isValidRemoteName("a$b"));
++}
++
++TEST(OstreeState, CommitValidation)
++{
++    EXPECT_TRUE(isValidCommit(""));
++    EXPECT_TRUE(isValidCommit(commitA));
++    EXPECT_TRUE(isValidCommit(
++        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
++
++    EXPECT_FALSE(isValidCommit("abc"));
++    EXPECT_FALSE(isValidCommit(
++        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
++    EXPECT_FALSE(isValidCommit(
++        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
++    EXPECT_FALSE(isValidCommit(
++        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
++}
++
++TEST(OstreeState, ValidateRequest)
++{
++    UpdateRequest request{"ostree://host/", "lec-imx95-base",
++                          std::string(commitA)};
++    EXPECT_EQ(validateRequest(request), RequestValidation::valid);
++
++    request.branch = "bad/branch";
++    EXPECT_EQ(validateRequest(request), RequestValidation::invalidBranch);
++    EXPECT_EQ(validationErrorText(RequestValidation::invalidBranch),
++              "invalid ostree branch");
++
++    request.branch = "";
++    request.commit = "abcd";
++    EXPECT_EQ(validateRequest(request), RequestValidation::invalidCommit);
++    EXPECT_EQ(validationErrorText(RequestValidation::invalidCommit),
++              "invalid ostree commit");
++}
++
++TEST(OstreeState, CommitCompare)
++{
++    EXPECT_TRUE(isSameCommit(commitA, commitA));
++    EXPECT_FALSE(isSameCommit(commitA, commitB));
++    EXPECT_FALSE(isSameCommit("", ""));
++    EXPECT_FALSE(isSameCommit(commitA, ""));
++}
++
++TEST(OstreeState, ConfigDefaultsFallback)
++{
++    EXPECT_EQ(selectBranch("", "lec-imx95-base"), "lec-imx95-base");
++    EXPECT_EQ(selectBranch("override", "lec-imx95-base"), "override");
++    EXPECT_EQ(selectCommit("", commitA), commitA);
++    EXPECT_EQ(selectCommit(commitB, commitA), commitB);
++}
++
++TEST(OstreeState, ResolveConfig)
++{
++    OstreeConfig config =
++        resolveOstreeConfig("", "", "adlink", "lec-imx95-base");
++    EXPECT_EQ(config.remote, "adlink");
++    EXPECT_EQ(config.branch, "lec-imx95-base");
++
++    config = resolveOstreeConfig("custom", "dev", "adlink", "lec-imx95-base");
++    EXPECT_EQ(config.remote, "custom");
++    EXPECT_EQ(config.branch, "dev");
++
++    config =
++        resolveOstreeConfig("bad remote", "dev", "adlink", "lec-imx95-base");
++    EXPECT_EQ(config.remote, "adlink");
++    EXPECT_EQ(config.branch, "dev");
++
++    config =
++        resolveOstreeConfig("custom", "bad/branch", "adlink", "lec-imx95-base");
++    EXPECT_EQ(config.remote, "custom");
++    EXPECT_EQ(config.branch, "lec-imx95-base");
++
++    config = resolveOstreeConfig("", "", "", "");
++    EXPECT_TRUE(config.remote.empty());
++    EXPECT_TRUE(config.branch.empty());
++}
+-- 
+2.34.1
+

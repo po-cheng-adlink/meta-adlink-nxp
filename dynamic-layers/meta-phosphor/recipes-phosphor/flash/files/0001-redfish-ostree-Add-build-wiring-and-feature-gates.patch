@@ -1,0 +1,240 @@
+From 5e60cf8932e28b1f06b4cd755724c9c9ebfdbfb7 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Wed, 16 Dec 2026 14:17:12 +0800
+Subject: [PATCH 1/9] redfish-ostree: Add build wiring and feature gates
+
+- Add meson options for redfish-ostree and tarball-stack feature gates.
+- Wire phosphor-redfish-ostree executable, config.h keys, and service unit.
+- Add gated ostree-utest target.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ meson.build                                   | 112 +++++++++++++-----
+ meson.options                                 |  30 +++++
+ ...openbmc_project.Software.Ostree.service.in |  11 ++
+ 3 files changed, 126 insertions(+), 27 deletions(-)
+ create mode 100644 xyz.openbmc_project.Software.Ostree.service.in
+
+diff --git a/meson.build b/meson.build
+index 92db933..0ddd95a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -88,6 +88,9 @@ conf.set_quoted('SYNC_LIST_DIR_PATH', get_option('sync-list-dir-path'))
+ conf.set_quoted('SYNC_LIST_FILE_NAME', get_option('sync-list-file-name'))
+ conf.set_quoted('BMC_MSL', get_option('bmc-msl'))
+ conf.set_quoted('REGEX_BMC_MSL', get_option('regex-bmc-msl'))
++conf.set_quoted('OSTREE_REMOTE', get_option('ostree-remote'))
++conf.set_quoted('OSTREE_DEFAULT_BRANCH', get_option('ostree-default-branch'))
++conf.set_quoted('OSTREE_BUSNAME', 'xyz.openbmc_project.Software.Ostree')
+ 
+ if get_option('host-bios-upgrade').allowed()
+     conf.set_quoted('BIOS_OBJPATH', get_option('bios-object-path'))
+@@ -147,12 +150,27 @@ unit_files = [
+     'reboot-guard-enable.service.in',
+     'force-reboot.service.in',
+     'usr-local.mount.in',
+-    'xyz.openbmc_project.Software.BMC.Updater.service.in',
+-    'xyz.openbmc_project.Software.Download.service.in',
+-    'xyz.openbmc_project.Software.Sync.service.in',
+-    'xyz.openbmc_project.Software.Version.service.in'
++    'xyz.openbmc_project.Software.Sync.service.in'
+ ]
+ 
++if get_option('image-updater').allowed()
++    unit_files += [
++        'xyz.openbmc_project.Software.BMC.Updater.service.in'
++    ]
++endif
++
++if get_option('download-manager').allowed()
++    unit_files += [
++        'xyz.openbmc_project.Software.Download.service.in'
++    ]
++endif
++
++if get_option('version-software-manager').allowed()
++    unit_files += [
++        'xyz.openbmc_project.Software.Version.service.in'
++    ]
++endif
++
+ image_updater_sources = files(
+     'activation.cpp',
+     'images.cpp',
+@@ -241,20 +259,24 @@ if (get_option('verify-signature').allowed())
+     )
+ endif
+ 
+-executable(
+-    'phosphor-download-manager',
+-    'download_manager.cpp',
+-    'download_manager_main.cpp',
+-    dependencies: deps,
+-    install: true
+-)
++if get_option('download-manager').allowed()
++    executable(
++        'phosphor-download-manager',
++        'download_manager.cpp',
++        'download_manager_main.cpp',
++        dependencies: deps,
++        install: true
++    )
++endif
+ 
+-executable(
+-    'phosphor-image-updater',
+-    image_updater_sources,
+-    dependencies: [deps, ssl, boost_dep],
+-    install: true
+-)
++if get_option('image-updater').allowed()
++    executable(
++        'phosphor-image-updater',
++        image_updater_sources,
++        dependencies: [deps, ssl, boost_dep],
++        install: true
++    )
++endif
+ 
+ software_manager_common_sources = files()
+ 
+@@ -271,16 +293,41 @@ if get_option('software-update-dbus-interface').allowed()
+     ]
+ endif
+ 
+-executable(
+-    'phosphor-version-software-manager',
+-    'image_manager.cpp',
+-    'image_manager_main.cpp',
+-    'version.cpp',
+-    'watch.cpp',
+-    software_manager_common_sources,
+-    dependencies: [deps, ssl],
+-    install: true
+-)
++if get_option('version-software-manager').allowed()
++    executable(
++        'phosphor-version-software-manager',
++        'image_manager.cpp',
++        'image_manager_main.cpp',
++        'version.cpp',
++        'watch.cpp',
++        software_manager_common_sources,
++        dependencies: [deps, ssl],
++        install: true
++    )
++endif
++
++if get_option('redfish-ostree').allowed()
++    ostree_sources = files(
++        'ostree_main.cpp',
++        'ostree_manager.cpp',
++        'ostree_activation.cpp',
++        'ostree_cmd.cpp',
++        'ostree_state.cpp',
++        'version.cpp',
++        'utils.cpp',
++    )
++
++    executable(
++        'phosphor-redfish-ostree',
++        ostree_sources,
++        dependencies: [deps, ssl, boost_dep],
++        install: true
++    )
++
++    unit_files += [
++        'xyz.openbmc_project.Software.Ostree.service.in'
++    ]
++endif
+ 
+ install_data('obmc-flash-bmc',
+     install_mode: 'rwxr-xr-x',
+@@ -330,6 +377,17 @@ if not build_tests.disabled()
+             dependencies: [deps, gtest, include_srcs, ssl]
+         )
+ )
++    if get_option('redfish-ostree').allowed()
++        test('ostree-utest',
++            executable(
++                'ostree-utest',
++                './test/ostree_utest.cpp',
++                'ostree_state.cpp',
++                'ostree_cmd.cpp',
++                dependencies: [deps, gtest]
++            )
++        )
++    endif
+ endif
+ 
+ if get_option('usb-code-update').allowed()
+diff --git a/meson.options b/meson.options
+index 605786d..4865a47 100644
+--- a/meson.options
++++ b/meson.options
+@@ -25,6 +25,26 @@ option(
+     description: 'Firmware update via USB.',
+ )
+ 
++option(
++    'redfish-ostree', type: 'feature', value: 'disabled',
++    description: 'Build the phosphor-redfish-ostree update daemon.',
++)
++
++option(
++    'image-updater', type: 'feature', value: 'enabled',
++    description: 'Build the phosphor-image-updater tarball daemon.',
++)
++
++option(
++    'download-manager', type: 'feature', value: 'enabled',
++    description: 'Build the phosphor-download-manager TFTP daemon.',
++)
++
++option(
++    'version-software-manager', type: 'feature', value: 'enabled',
++    description: 'Build the phosphor-version-software-manager daemon.',
++)
++
+ option('software-update-dbus-interface', type: 'feature', value: 'enabled',
+     description: 'Implementation using software update D-Bus interface - https://github.com/openbmc/docs/blob/master/designs/code-update.md.',
+ )
+@@ -113,6 +133,16 @@ option(
+     description: 'The Regular expression to parse the MSL.',
+ )
+ 
++option(
++    'ostree-remote', type: 'string', value: 'adlink',
++    description: 'Configured OSTree remote name for redfish-ostree.',
++)
++
++option(
++    'ostree-default-branch', type: 'string', value: 'lec-imx95-base',
++    description: 'Default OSTree branch for redfish-ostree.',
++)
++
+ option(
+     'bios-object-path', type: 'string',
+     value: '/xyz/openbmc_project/software/bios_active',
+diff --git a/xyz.openbmc_project.Software.Ostree.service.in b/xyz.openbmc_project.Software.Ostree.service.in
+new file mode 100644
+index 0000000..ba8982b
+--- /dev/null
++++ b/xyz.openbmc_project.Software.Ostree.service.in
+@@ -0,0 +1,11 @@
++[Unit]
++Description=Phosphor Redfish OSTree Update Manager
++
++[Service]
++ExecStart=/usr/bin/phosphor-redfish-ostree
++Restart=always
++Type=dbus
++BusName=xyz.openbmc_project.Software.Ostree
++
++[Install]
++WantedBy=multi-user.target
+-- 
+2.34.1
+

@@ -1,0 +1,548 @@
+From 12e8878b051dae4cbf344505642c3bcb0913c5e8 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Wed, 16 Dec 2026 16:39:13 +0800
+Subject: [PATCH 4/9] redfish-ostree: Add deployment objects and state machine
+
+- Add Activation/ActivationProgress wrappers and OstreeDeployment composition.
+- Add deployment state transitions and progress mapping helpers.
+- Add manager deployment map helpers and state machine tests.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_activation.cpp | 163 ++++++++++++++++++++++++++++++++++++++++++
+ ostree_activation.hpp | 125 ++++++++++++++++++++++++++++++++
+ ostree_manager.cpp    |  31 ++++++++
+ ostree_manager.hpp    |  13 ++++
+ ostree_state.cpp      |  42 +++++++++++
+ ostree_state.hpp      |  20 ++++++
+ test/ostree_utest.cpp |  30 ++++++++
+ 7 files changed, 424 insertions(+)
+ create mode 100644 ostree_activation.cpp
+ create mode 100644 ostree_activation.hpp
+
+diff --git a/ostree_activation.cpp b/ostree_activation.cpp
+new file mode 100644
+index 0000000..b3f7a0c
+--- /dev/null
++++ b/ostree_activation.cpp
+@@ -0,0 +1,163 @@
++#include "config.h"
++
++#include "ostree_activation.hpp"
++
++#include <utility>
++
++namespace phosphor
++{
++namespace software
++{
++namespace ostree
++{
++
++namespace
++{
++
++softwareServer::Activation::Activations
++    toDbusActivation(DeploymentState state)
++{
++    switch (state)
++    {
++        case DeploymentState::ready:
++            return softwareServer::Activation::Activations::Ready;
++        case DeploymentState::deploy:
++            // PDI's Activations enum has no Deploy value; the pull phase
++            // reports Activating while ActivationProgress carries 10/20.
++            return softwareServer::Activation::Activations::Activating;
++        case DeploymentState::activating:
++            return softwareServer::Activation::Activations::Activating;
++        case DeploymentState::staged:
++            return softwareServer::Activation::Activations::Staged;
++        case DeploymentState::failed:
++            return softwareServer::Activation::Activations::Failed;
++        case DeploymentState::active:
++            return softwareServer::Activation::Activations::Active;
++    }
++    return softwareServer::Activation::Activations::Invalid;
++}
++
++} // namespace
++
++OstreeActivation::OstreeActivation(
++    sdbusplus::bus_t& bus, const std::string& path,
++    OnRequestedActive onRequestedActive) :
++    ActivationInherit(bus, path.c_str(), ActivationInherit::action::defer_emit),
++    onRequestedActive(std::move(onRequestedActive))
++{
++    softwareServer::Activation::activation(
++        softwareServer::Activation::Activations::Ready);
++    emit_object_added();
++}
++
++auto OstreeActivation::activation(Activations value) -> Activations
++{
++    if (value == softwareServer::Activation::activation())
++    {
++        return softwareServer::Activation::activation(value);
++    }
++    // Activation is daemon-owned; direct D-Bus writes cannot drive it.
++    return softwareServer::Activation::activation();
++}
++
++auto OstreeActivation::requestedActivation(RequestedActivations value)
++    -> RequestedActivations
++{
++    const auto previous =
++        softwareServer::Activation::requestedActivation();
++    const auto result =
++        softwareServer::Activation::requestedActivation(value);
++    if (value == softwareServer::Activation::RequestedActivations::Active &&
++        previous != softwareServer::Activation::RequestedActivations::Active &&
++        onRequestedActive)
++    {
++        onRequestedActive();
++    }
++    return result;
++}
++
++bool OstreeActivation::transitionTo(DeploymentState next)
++{
++    if (!canTransition(state, next))
++    {
++        return false;
++    }
++    const auto dbusValue = toDbusActivation(next);
++    if (dbusValue != softwareServer::Activation::activation())
++    {
++        softwareServer::Activation::activation(dbusValue);
++    }
++    state = next;
++    return true;
++}
++
++DeploymentState OstreeActivation::getState() const noexcept
++{
++    return state;
++}
++
++OstreeActivationProgress::OstreeActivationProgress(sdbusplus::bus_t& bus,
++                                                   const std::string& path) :
++    ActivationProgressInherit(
++        bus, path.c_str(),
++        ActivationProgressInherit::action::emit_interface_added)
++{
++    progress(0);
++}
++
++OstreeDeployment::OstreeDeployment(
++    sdbusplus::bus_t& bus, const std::string& id, const std::string& commit,
++    OstreeActivation::OnRequestedActive onRequestedActive) :
++    id(id), commit(commit)
++{
++    const std::string path = std::string(SOFTWARE_OBJPATH) + "/" + id;
++    version = std::make_unique<phosphor::software::manager::Version>(
++        bus, path, commit, softwareServer::Version::VersionPurpose::BMC, "",
++        "", std::vector<std::string>{},
++        phosphor::software::manager::eraseFunc{}, id);
++    progress = std::make_unique<OstreeActivationProgress>(bus, path);
++    activation = std::make_unique<OstreeActivation>(
++        bus, path, std::move(onRequestedActive));
++}
++
++const std::string& OstreeDeployment::getId() const noexcept
++{
++    return id;
++}
++
++const std::string& OstreeDeployment::getCommit() const noexcept
++{
++    return commit;
++}
++
++DeploymentState OstreeDeployment::getState() const noexcept
++{
++    return activation->getState();
++}
++
++bool OstreeDeployment::transitionTo(DeploymentState next)
++{
++    if (!activation->transitionTo(next))
++    {
++        return false;
++    }
++    if (next != DeploymentState::failed)
++    {
++        progress->progress(progressFor(next));
++    }
++    return true;
++}
++
++void OstreeDeployment::setProgress(uint8_t value)
++{
++    progress->progress(value);
++}
++
++OstreeActivation& OstreeDeployment::getActivation() noexcept
++{
++    return *activation;
++}
++
++} // namespace ostree
++} // namespace software
++} // namespace phosphor
+diff --git a/ostree_activation.hpp b/ostree_activation.hpp
+new file mode 100644
+index 0000000..1e4e15a
+--- /dev/null
++++ b/ostree_activation.hpp
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include "ostree_state.hpp"
++#include "version.hpp"
++
++#include <sdbusplus/bus.hpp>
++#include <sdbusplus/server.hpp>
++#include <xyz/openbmc_project/Software/Activation/server.hpp>
++#include <xyz/openbmc_project/Software/ActivationProgress/server.hpp>
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++
++namespace phosphor
++{
++namespace software
++{
++namespace ostree
++{
++
++namespace softwareServer = sdbusplus::server::xyz::openbmc_project::software;
++
++using ActivationInherit =
++    sdbusplus::server::object_t<softwareServer::Activation>;
++using ActivationProgressInherit =
++    sdbusplus::server::object_t<softwareServer::ActivationProgress>;
++
++/** @class OstreeActivation
++ *  @brief OSTree-specific Software.Activation implementation.
++ *  @details Translates the daemon state machine onto the PDI Activation
++ *  interface. Activation is daemon-owned; RequestedActivation=Active is
++ *  forwarded to the orchestration callback.
++ */
++class OstreeActivation : public ActivationInherit
++{
++  public:
++    using OnRequestedActive = std::function<void()>;
++
++    /** @brief Constructs OstreeActivation.
++     *
++     *  @param[in] bus                - D-Bus bus object.
++     *  @param[in] path               - D-Bus object path.
++     *  @param[in] onRequestedActive  - Called on RequestedActivation=Active.
++     */
++    OstreeActivation(sdbusplus::bus_t& bus, const std::string& path,
++                     OnRequestedActive onRequestedActive);
++
++    /** @brief Overridden Activation property setter. */
++    Activations activation(Activations value) override;
++
++    /** @brief Overridden RequestedActivation property setter. */
++    RequestedActivations
++        requestedActivation(RequestedActivations value) override;
++
++    using ActivationInherit::activation;
++    using ActivationInherit::requestedActivation;
++
++    /** @brief Advance the internal state machine. */
++    bool transitionTo(DeploymentState next);
++
++    /** @brief Current internal deployment state. */
++    DeploymentState getState() const noexcept;
++
++  private:
++    OnRequestedActive onRequestedActive;
++    DeploymentState state = DeploymentState::ready;
++};
++
++/** @class OstreeActivationProgress
++ *  @brief Software.ActivationProgress implementation for deployments.
++ */
++class OstreeActivationProgress : public ActivationProgressInherit
++{
++  public:
++    /** @brief Constructs OstreeActivationProgress with progress 0.
++     *
++     *  @param[in] bus  - D-Bus bus object.
++     *  @param[in] path - D-Bus object path.
++     */
++    OstreeActivationProgress(sdbusplus::bus_t& bus, const std::string& path);
++};
++
++/** @class OstreeDeployment
++ *  @brief D-Bus Version/Activation/ActivationProgress composite object.
++ */
++class OstreeDeployment
++{
++  public:
++    /** @brief Constructs deployment objects under SOFTWARE_OBJPATH.
++     *
++     *  @param[in] bus                - D-Bus bus object.
++     *  @param[in] id                 - Deployment object path id.
++     *  @param[in] commit             - OSTree commit id.
++     *  @param[in] onRequestedActive  - Called on RequestedActivation=Active.
++     */
++    OstreeDeployment(sdbusplus::bus_t& bus, const std::string& id,
++                     const std::string& commit,
++                     OstreeActivation::OnRequestedActive onRequestedActive);
++    ~OstreeDeployment() = default;
++
++    OstreeDeployment(const OstreeDeployment&) = delete;
++    OstreeDeployment& operator=(const OstreeDeployment&) = delete;
++    OstreeDeployment(OstreeDeployment&&) = delete;
++    OstreeDeployment& operator=(OstreeDeployment&&) = delete;
++
++    const std::string& getId() const noexcept;
++    const std::string& getCommit() const noexcept;
++    DeploymentState getState() const noexcept;
++    bool transitionTo(DeploymentState next);
++    void setProgress(uint8_t value);
++    OstreeActivation& getActivation() noexcept;
++
++  private:
++    std::string id;
++    std::string commit;
++    std::unique_ptr<phosphor::software::manager::Version> version;
++    std::unique_ptr<OstreeActivationProgress> progress;
++    std::unique_ptr<OstreeActivation> activation;
++};
++
++} // namespace ostree
++} // namespace software
++} // namespace phosphor
+diff --git a/ostree_manager.cpp b/ostree_manager.cpp
+index bd88cbb..400ba40 100644
+--- a/ostree_manager.cpp
++++ b/ostree_manager.cpp
+@@ -114,6 +114,37 @@ void OstreeManager::resolvePendingRequest()
+         pendingRequest->commit);
+ }
+ 
++std::string OstreeManager::createDeployment(
++    const std::string& commit,
++    OstreeActivation::OnRequestedActive onRequestedActive)
++{
++    const std::string id =
++        "ostree_update_" + std::to_string(nextUpdateId++);
++    deployments.emplace(
++        id, std::make_unique<OstreeDeployment>(
++                bus, id, commit, std::move(onRequestedActive)));
++    return id;
++}
++
++void OstreeManager::removeDeployment(const std::string& id)
++{
++    deployments.erase(id);
++}
++
++void OstreeManager::failDeployment(const std::string& id,
++                                   const std::string& reason)
++{
++    auto iterator = deployments.find(id);
++    if (iterator == deployments.end())
++    {
++        return;
++    }
++    const std::string commit = iterator->second->getCommit();
++    iterator->second->transitionTo(DeploymentState::failed);
++    logImageFailure(reason, commit);
++    deployments.erase(iterator);
++}
++
+ void OstreeManager::logInternalFailure(const std::string& reason)
+ {
+     using phosphor::logging::report;
+diff --git a/ostree_manager.hpp b/ostree_manager.hpp
+index cf578bf..875ab24 100644
+--- a/ostree_manager.hpp
++++ b/ostree_manager.hpp
+@@ -1,13 +1,18 @@
+ #pragma once
+ 
++#include "ostree_activation.hpp"
+ #include "ostree_state.hpp"
+ 
+ #include <boost/asio/io_context.hpp>
+ #include <sdbusplus/asio/connection.hpp>
+ #include <sdbusplus/server/interface.hpp>
+ 
++#include <cstdint>
++#include <functional>
++#include <memory>
+ #include <optional>
+ #include <string>
++#include <unordered_map>
+ 
+ namespace phosphor
+ {
+@@ -43,6 +48,11 @@ class OstreeManager
+ 
+   private:
+     void resolvePendingRequest();
++    std::string createDeployment(
++        const std::string& commit,
++        OstreeActivation::OnRequestedActive onRequestedActive);
++    void removeDeployment(const std::string& id);
++    void failDeployment(const std::string& id, const std::string& reason);
+     void logInternalFailure(const std::string& reason);
+     void logImageFailure(const std::string& reason, const std::string& path);
+     void logRawEntry(const std::string& message);
+@@ -51,6 +61,9 @@ class OstreeManager
+     boost::asio::io_context& io;
+     sdbusplus::server::interface_t controlInterface;
+     bool busy = false;
++    std::unordered_map<std::string, std::unique_ptr<OstreeDeployment>>
++        deployments;
++    uint64_t nextUpdateId = 0;
+     std::optional<UpdateRequest> pendingRequest;
+ };
+ 
+diff --git a/ostree_state.cpp b/ostree_state.cpp
+index ff91b42..7a8804d 100644
+--- a/ostree_state.cpp
++++ b/ostree_state.cpp
+@@ -88,6 +88,48 @@ std::string_view validationErrorText(RequestValidation result) noexcept
+     return "";
+ }
+ 
++bool canTransition(DeploymentState from, DeploymentState to) noexcept
++{
++    switch (from)
++    {
++        case DeploymentState::ready:
++            return to == DeploymentState::deploy ||
++                   to == DeploymentState::active ||
++                   to == DeploymentState::failed;
++        case DeploymentState::deploy:
++            return to == DeploymentState::activating ||
++                   to == DeploymentState::failed;
++        case DeploymentState::activating:
++            return to == DeploymentState::staged ||
++                   to == DeploymentState::failed;
++        case DeploymentState::staged:
++        case DeploymentState::failed:
++        case DeploymentState::active:
++            return false;
++    }
++    return false;
++}
++
++uint8_t progressFor(DeploymentState state) noexcept
++{
++    switch (state)
++    {
++        case DeploymentState::ready:
++            return 0;
++        case DeploymentState::deploy:
++            return 10;
++        case DeploymentState::activating:
++            return 20;
++        case DeploymentState::staged:
++            return 80;
++        case DeploymentState::active:
++            return 100;
++        case DeploymentState::failed:
++            return 0;
++    }
++    return 0;
++}
++
+ } // namespace ostree
+ } // namespace software
+ } // namespace phosphor
+diff --git a/ostree_state.hpp b/ostree_state.hpp
+index b4016e3..4b5242d 100644
+--- a/ostree_state.hpp
++++ b/ostree_state.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <string>
+ #include <string_view>
+ 
+@@ -32,6 +33,19 @@ enum class RequestValidation
+     invalidCommit,
+ };
+ 
++/** @enum DeploymentState
++ *  @brief Internal OSTree deployment state.
++ */
++enum class DeploymentState
++{
++    ready,
++    deploy,
++    activating,
++    staged,
++    failed,
++    active,
++};
++
+ /** @brief Check whether a branch override is safe to use.
+  *
+  *  @param[in] branch - Branch name; empty selects the configured default.
+@@ -53,6 +67,12 @@ RequestValidation validateRequest(const UpdateRequest& request) noexcept;
+ /** @brief Human-readable text for a validation result. */
+ std::string_view validationErrorText(RequestValidation result) noexcept;
+ 
++/** @brief Check whether a deployment state transition is allowed. */
++bool canTransition(DeploymentState from, DeploymentState to) noexcept;
++
++/** @brief ActivationProgress value for a deployment state. */
++uint8_t progressFor(DeploymentState state) noexcept;
++
+ } // namespace ostree
+ } // namespace software
+ } // namespace phosphor
+diff --git a/test/ostree_utest.cpp b/test/ostree_utest.cpp
+index 1dde0ed..dfa120a 100644
+--- a/test/ostree_utest.cpp
++++ b/test/ostree_utest.cpp
+@@ -85,3 +85,33 @@ TEST(OstreeCmd, RunSyncDoesNotUseShell)
+     EXPECT_EQ(result.rc, 0);
+     EXPECT_EQ(result.output, "a; echo injected\n");
+ }
++
++TEST(OstreeState, TransitionValidity)
++{
++    EXPECT_TRUE(canTransition(DeploymentState::ready, DeploymentState::deploy));
++    EXPECT_TRUE(canTransition(DeploymentState::ready, DeploymentState::active));
++    EXPECT_TRUE(canTransition(DeploymentState::ready, DeploymentState::failed));
++    EXPECT_TRUE(
++        canTransition(DeploymentState::deploy, DeploymentState::activating));
++    EXPECT_TRUE(canTransition(DeploymentState::deploy, DeploymentState::failed));
++    EXPECT_TRUE(
++        canTransition(DeploymentState::activating, DeploymentState::staged));
++    EXPECT_TRUE(
++        canTransition(DeploymentState::activating, DeploymentState::failed));
++    EXPECT_FALSE(canTransition(DeploymentState::ready, DeploymentState::staged));
++    EXPECT_FALSE(
++        canTransition(DeploymentState::staged, DeploymentState::active));
++    EXPECT_FALSE(
++        canTransition(DeploymentState::failed, DeploymentState::active));
++    EXPECT_FALSE(
++        canTransition(DeploymentState::active, DeploymentState::failed));
++}
++
++TEST(OstreeState, ProgressMapping)
++{
++    EXPECT_EQ(progressFor(DeploymentState::ready), 0);
++    EXPECT_EQ(progressFor(DeploymentState::deploy), 10);
++    EXPECT_EQ(progressFor(DeploymentState::activating), 20);
++    EXPECT_EQ(progressFor(DeploymentState::staged), 80);
++    EXPECT_EQ(progressFor(DeploymentState::active), 100);
++}
+-- 
+2.34.1
+

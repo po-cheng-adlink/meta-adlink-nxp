@@ -1,0 +1,374 @@
+From 5af64f3f13052be23cd6b1c8dae70d8f1aa9019d Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Wed, 16 Dec 2026 16:44:50 +0800
+Subject: [PATCH 5/9] redfish-ostree: Wire update orchestration and
+ associations
+
+- Add association host for updateable software_version tuples.
+- Resolve targets, create deployment objects, and run pull/deploy/arm flow.
+- Handle same-commit activation, staged busy state, and failure cleanup.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_manager.cpp | 209 +++++++++++++++++++++++++++++++++++++++++++--
+ ostree_manager.hpp |  58 ++++++++++++-
+ 2 files changed, 254 insertions(+), 13 deletions(-)
+
+diff --git a/ostree_manager.cpp b/ostree_manager.cpp
+index 400ba40..4ffcc54 100644
+--- a/ostree_manager.cpp
++++ b/ostree_manager.cpp
+@@ -59,11 +59,49 @@ const sdbusplus::vtable_t controlVtable[] = {
+ 
+ } // namespace
+ 
++OstreeAssociationHost::OstreeAssociationHost(sdbusplus::bus_t& bus,
++                                             const std::string& path) :
++    AssociationDefinitionsInherit(
++        bus, path.c_str(), AssociationDefinitionsInherit::action::defer_emit)
++{
++    associations(assocs);
++    emit_object_added();
++}
++
++void OstreeAssociationHost::add(const std::string& forward,
++                                const std::string& reverse,
++                                const std::string& target)
++{
++    assocs.emplace_back(forward, reverse, target);
++    associations(assocs);
++}
++
++void OstreeAssociationHost::remove(const std::string& forward,
++                                   const std::string& reverse,
++                                   const std::string& target)
++{
++    for (auto iterator = assocs.begin(); iterator != assocs.end();)
++    {
++        if (std::get<0>(*iterator) == forward &&
++            std::get<1>(*iterator) == reverse &&
++            std::get<2>(*iterator) == target)
++        {
++            iterator = assocs.erase(iterator);
++        }
++        else
++        {
++            ++iterator;
++        }
++    }
++    associations(assocs);
++}
++
+ OstreeManager::OstreeManager(sdbusplus::asio::connection& bus,
+                              boost::asio::io_context& io) :
+     bus(bus), io(io),
+     controlInterface(bus, controlObjectPath, controlInterfaceName,
+-                     controlVtable, this)
++                     controlVtable, this),
++    cmd(OSTREE_REMOTE, io), associationHost(bus, SOFTWARE_OBJPATH)
+ {}
+ 
+ void OstreeManager::handleStartOstreeUpdate(const std::string& uri,
+@@ -108,21 +146,41 @@ void OstreeManager::resolvePendingRequest()
+         return;
+     }
+ 
+-    info("OSTree update request accepted: uri={URI} branch={BRANCH} "
+-         "commit={COMMIT}",
+-        "URI", pendingRequest->uri, "BRANCH", effectiveBranch, "COMMIT",
+-        pendingRequest->commit);
++    cmd.resolveTarget(
++        effectiveBranch, pendingRequest->commit,
++        [this](CommandResult result, std::string resolvedCommit) {
++            handleResolveResult(std::move(result), std::move(resolvedCommit));
++        });
+ }
+ 
+-std::string OstreeManager::createDeployment(
+-    const std::string& commit,
+-    OstreeActivation::OnRequestedActive onRequestedActive)
++void OstreeManager::handleResolveResult(CommandResult result,
++                                        std::string resolvedCommit)
++{
++    if (result.rc != 0 || resolvedCommit.empty())
++    {
++        logInternalFailure("failed to resolve ostree update target");
++        pendingRequest.reset();
++        busy = false;
++        return;
++    }
++
++    const std::string id = createDeployment(resolvedCommit);
++    activeUpdate = ActiveUpdate{id, std::move(resolvedCommit)};
++    pendingRequest.reset();
++}
++
++std::string OstreeManager::createDeployment(const std::string& commit)
+ {
+     const std::string id =
+         "ostree_update_" + std::to_string(nextUpdateId++);
+     deployments.emplace(
+         id, std::make_unique<OstreeDeployment>(
+-                bus, id, commit, std::move(onRequestedActive)));
++                bus, id, commit, [this, id] {
++                    boost::asio::post(io, [this, id] {
++                        onDeploymentActivated(id);
++                    });
++                }));
++    addUpdateableAssociation(id);
+     return id;
+ }
+ 
+@@ -145,6 +203,139 @@ void OstreeManager::failDeployment(const std::string& id,
+     deployments.erase(iterator);
+ }
+ 
++OstreeDeployment* OstreeManager::findDeployment(const std::string& id)
++{
++    auto iterator = deployments.find(id);
++    if (iterator == deployments.end())
++    {
++        return nullptr;
++    }
++    return iterator->second.get();
++}
++
++std::string OstreeManager::deploymentPath(const std::string& id) const
++{
++    return std::string(SOFTWARE_OBJPATH) + "/" + id;
++}
++
++void OstreeManager::addUpdateableAssociation(const std::string& id)
++{
++    associationHost.add(UPDATEABLE_FWD_ASSOCIATION,
++                        UPDATEABLE_REV_ASSOCIATION, deploymentPath(id));
++}
++
++void OstreeManager::removeUpdateableAssociation(const std::string& id)
++{
++    associationHost.remove(UPDATEABLE_FWD_ASSOCIATION,
++                           UPDATEABLE_REV_ASSOCIATION, deploymentPath(id));
++}
++
++void OstreeManager::onDeploymentActivated(const std::string& id)
++{
++    OstreeDeployment* deployment = findDeployment(id);
++    if (deployment == nullptr || !activeUpdate ||
++        activeUpdate->updateId != id)
++    {
++        return;
++    }
++
++    const AdminStatusResult statusResult = cmd.adminStatus();
++    if (statusResult.rc != 0 ||
++        statusResult.status.runningCommit.empty())
++    {
++        logInternalFailure("failed to read ostree deployment status");
++        removeUpdateableAssociation(id);
++        deployment->transitionTo(DeploymentState::failed);
++        removeDeployment(id);
++        activeUpdate.reset();
++        pendingRequest.reset();
++        busy = false;
++        return;
++    }
++
++    if (activeUpdate->resolvedCommit == statusResult.status.runningCommit)
++    {
++        deployment->transitionTo(DeploymentState::active);
++        removeUpdateableAssociation(id);
++        removeDeployment(id);
++        activeUpdate.reset();
++        pendingRequest.reset();
++        busy = false;
++        return;
++    }
++
++    if (!deployment->transitionTo(DeploymentState::deploy))
++    {
++        abortDeployment(id, "invalid ostree deployment state");
++        return;
++    }
++    cmd.pull(activeUpdate->resolvedCommit,
++             [this, id](CommandResult result) {
++                 handlePullResult(id, std::move(result));
++             });
++}
++
++void OstreeManager::handlePullResult(const std::string& id,
++                                     CommandResult result)
++{
++    OstreeDeployment* deployment = findDeployment(id);
++    if (deployment == nullptr)
++    {
++        return;
++    }
++    if (result.rc != 0)
++    {
++        abortDeployment(id, "ostree pull failed");
++        return;
++    }
++    if (!deployment->transitionTo(DeploymentState::activating))
++    {
++        abortDeployment(id, "invalid ostree deployment state");
++        return;
++    }
++    cmd.deploy([this, id](CommandResult deployResult) {
++        handleDeployResult(id, std::move(deployResult));
++    });
++}
++
++void OstreeManager::handleDeployResult(const std::string& id,
++                                       CommandResult result)
++{
++    OstreeDeployment* deployment = findDeployment(id);
++    if (deployment == nullptr)
++    {
++        return;
++    }
++    if (result.rc != 0)
++    {
++        abortDeployment(id, "ostree admin upgrade failed");
++        return;
++    }
++    const CommandResult armResult = cmd.armBootEnv();
++    if (armResult.rc != 0)
++    {
++        abortDeployment(id, "failed to arm boot counter");
++        return;
++    }
++    if (!deployment->transitionTo(DeploymentState::staged))
++    {
++        abortDeployment(id, "invalid ostree deployment state");
++        return;
++    }
++    activeUpdate.reset();
++    pendingRequest.reset();
++}
++
++void OstreeManager::abortDeployment(const std::string& id,
++                                    const std::string& reason)
++{
++    removeUpdateableAssociation(id);
++    failDeployment(id, reason);
++    activeUpdate.reset();
++    pendingRequest.reset();
++    busy = false;
++}
++
+ void OstreeManager::logInternalFailure(const std::string& reason)
+ {
+     using phosphor::logging::report;
+diff --git a/ostree_manager.hpp b/ostree_manager.hpp
+index 875ab24..0321f12 100644
+--- a/ostree_manager.hpp
++++ b/ostree_manager.hpp
+@@ -1,18 +1,22 @@
+ #pragma once
+ 
+ #include "ostree_activation.hpp"
++#include "ostree_cmd.hpp"
+ #include "ostree_state.hpp"
+ 
+ #include <boost/asio/io_context.hpp>
+ #include <sdbusplus/asio/connection.hpp>
++#include <sdbusplus/server.hpp>
+ #include <sdbusplus/server/interface.hpp>
++#include <xyz/openbmc_project/Association/Definitions/server.hpp>
+ 
+ #include <cstdint>
+-#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <tuple>
+ #include <unordered_map>
++#include <vector>
+ 
+ namespace phosphor
+ {
+@@ -21,6 +25,36 @@ namespace software
+ namespace ostree
+ {
+ 
++using AssociationList =
++    std::vector<std::tuple<std::string, std::string, std::string>>;
++using AssociationDefinitionsInherit = sdbusplus::server::object_t<
++    sdbusplus::server::xyz::openbmc_project::association::Definitions>;
++
++/** @class OstreeAssociationHost
++ *  @brief Association.Definitions object at /xyz/openbmc_project/software.
++ */
++class OstreeAssociationHost : public AssociationDefinitionsInherit
++{
++  public:
++    /** @brief Constructs the association host object.
++     *
++     *  @param[in] bus  - D-Bus bus object.
++     *  @param[in] path - D-Bus object path.
++     */
++    OstreeAssociationHost(sdbusplus::bus_t& bus, const std::string& path);
++
++    /** @brief Add an association tuple. */
++    void add(const std::string& forward, const std::string& reverse,
++             const std::string& target);
++
++    /** @brief Remove an association tuple. */
++    void remove(const std::string& forward, const std::string& reverse,
++                const std::string& target);
++
++  private:
++    AssociationList assocs;
++};
++
+ /** @class OstreeManager
+  *  @brief Redfish-OSTree daemon control and update orchestration.
+  */
+@@ -47,12 +81,25 @@ class OstreeManager
+                                  const std::string& commit);
+ 
+   private:
++    struct ActiveUpdate
++    {
++        std::string updateId;
++        std::string resolvedCommit;
++    };
++
+     void resolvePendingRequest();
+-    std::string createDeployment(
+-        const std::string& commit,
+-        OstreeActivation::OnRequestedActive onRequestedActive);
++    void handleResolveResult(CommandResult result, std::string resolvedCommit);
++    void onDeploymentActivated(const std::string& id);
++    void handlePullResult(const std::string& id, CommandResult result);
++    void handleDeployResult(const std::string& id, CommandResult result);
++    void abortDeployment(const std::string& id, const std::string& reason);
++    std::string createDeployment(const std::string& commit);
+     void removeDeployment(const std::string& id);
+     void failDeployment(const std::string& id, const std::string& reason);
++    OstreeDeployment* findDeployment(const std::string& id);
++    std::string deploymentPath(const std::string& id) const;
++    void addUpdateableAssociation(const std::string& id);
++    void removeUpdateableAssociation(const std::string& id);
+     void logInternalFailure(const std::string& reason);
+     void logImageFailure(const std::string& reason, const std::string& path);
+     void logRawEntry(const std::string& message);
+@@ -60,11 +107,14 @@ class OstreeManager
+     sdbusplus::asio::connection& bus;
+     boost::asio::io_context& io;
+     sdbusplus::server::interface_t controlInterface;
++    OstreeCmd cmd;
++    OstreeAssociationHost associationHost;
+     bool busy = false;
+     std::unordered_map<std::string, std::unique_ptr<OstreeDeployment>>
+         deployments;
+     uint64_t nextUpdateId = 0;
+     std::optional<UpdateRequest> pendingRequest;
++    std::optional<ActiveUpdate> activeUpdate;
+ };
+ 
+ } // namespace ostree
+-- 
+2.34.1
+

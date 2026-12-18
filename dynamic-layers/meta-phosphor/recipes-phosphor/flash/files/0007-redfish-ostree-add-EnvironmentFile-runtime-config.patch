@@ -1,0 +1,271 @@
+From 90ed586c179b5c2f4c44ce5f0b62f4ce893a39fa Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Fri, 18 Dec 2026 14:57:43 +0800
+Subject: [PATCH 7/9] redfish-ostree: add EnvironmentFile runtime config
+
+- Resolve remote and branch from env with compile defaults.
+- Load /etc/default/phosphor-ostree from the service unit.
+- Log effective config and warn on invalid overrides.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_manager.cpp                            | 41 ++++++++--
+ ostree_manager.hpp                            |  1 +
+ ostree_state.cpp                              | 75 ++++++++++++++++---
+ ostree_state.hpp                              | 30 ++++++++
+ ...openbmc_project.Software.Ostree.service.in |  1 +
+ 5 files changed, 134 insertions(+), 14 deletions(-)
+
+diff --git a/ostree_manager.cpp b/ostree_manager.cpp
+index 864bf88..aae94c6 100644
+--- a/ostree_manager.cpp
++++ b/ostree_manager.cpp
+@@ -9,6 +9,7 @@
+ #include <sdbusplus/exception.hpp>
+ #include <xyz/openbmc_project/Software/Image/error.hpp>
+ 
++#include <cstdlib>
+ #include <map>
+ #include <string_view>
+ #include <utility>
+@@ -31,6 +32,34 @@ constexpr auto controlInterfaceName =
+ constexpr auto busyFailureType =
+     "xyz.openbmc_project.Software.Image.Error.BusyFailure";
+ 
++std::string envValue(const char* name)
++{
++    const char* value = std::getenv(name);
++    if (value == nullptr)
++    {
++        return {};
++    }
++    return value;
++}
++
++OstreeConfig loadConfigFromEnv()
++{
++    const std::string remoteEnv = envValue("PHOSPHOR_OSTREE_REMOTE");
++    const std::string branchEnv = envValue("PHOSPHOR_OSTREE_BRANCH");
++    if (!remoteEnv.empty() && !isValidRemoteName(remoteEnv))
++    {
++        warning("Invalid PHOSPHOR_OSTREE_REMOTE value; using default",
++                "VALUE", remoteEnv);
++    }
++    if (!branchEnv.empty() && !isValidBranch(branchEnv))
++    {
++        warning("Invalid PHOSPHOR_OSTREE_BRANCH value; using default",
++                "VALUE", branchEnv);
++    }
++    return resolveOstreeConfig(remoteEnv, branchEnv, OSTREE_REMOTE,
++                               OSTREE_DEFAULT_BRANCH);
++}
++
+ int startOstreeUpdate(sd_bus_message* message, void* userdata,
+                       sd_bus_error* /*retError*/)
+ {
+@@ -101,8 +130,11 @@ OstreeManager::OstreeManager(sdbusplus::asio::connection& bus,
+     bus(bus), io(io),
+     controlInterface(bus, controlObjectPath, controlInterfaceName,
+                      controlVtable, this),
+-    cmd(OSTREE_REMOTE, io), associationHost(bus, SOFTWARE_OBJPATH)
++    config(loadConfigFromEnv()), cmd(config.remote, io),
++    associationHost(bus, SOFTWARE_OBJPATH)
+ {
++    info("OSTree runtime configuration: remote={REMOTE} branch={BRANCH}",
++         "REMOTE", config.remote, "BRANCH", config.branch);
+     initializeFromSystem();
+ }
+ 
+@@ -198,11 +230,10 @@ void OstreeManager::resolvePendingRequest()
+         return;
+     }
+ 
+-    const std::string effectiveBranch = pendingRequest->branch.empty()
+-                                            ? std::string(OSTREE_DEFAULT_BRANCH)
+-                                            : pendingRequest->branch;
++    const std::string effectiveBranch =
++        selectBranch(pendingRequest->branch, config.branch);
+     if (!isValidBranch(effectiveBranch) ||
+-        std::string_view(OSTREE_REMOTE).empty())
++        !isValidRemoteName(config.remote))
+     {
+         logInternalFailure("invalid ostree configuration");
+         pendingRequest.reset();
+diff --git a/ostree_manager.hpp b/ostree_manager.hpp
+index 89b63cf..e8de355 100644
+--- a/ostree_manager.hpp
++++ b/ostree_manager.hpp
+@@ -109,6 +109,7 @@ class OstreeManager
+     sdbusplus::asio::connection& bus;
+     boost::asio::io_context& io;
+     sdbusplus::server::interface_t controlInterface;
++    OstreeConfig config;
+     OstreeCmd cmd;
+     OstreeAssociationHost associationHost;
+     std::unique_ptr<phosphor::software::manager::Version> runningVersion;
+diff --git a/ostree_state.cpp b/ostree_state.cpp
+index 7a8804d..098c777 100644
+--- a/ostree_state.cpp
++++ b/ostree_state.cpp
+@@ -29,24 +29,30 @@ bool isHexDigit(char value) noexcept
+            (value >= 'a' && value <= 'f');
+ }
+ 
+-} // namespace
+-
+-bool isValidBranch(std::string_view branch) noexcept
++bool isValidName(std::string_view name) noexcept
+ {
+-    if (branch.empty())
+-    {
+-        return true;
+-    }
+-    if (!isAsciiAlnum(branch.front()))
++    if (name.empty() || !isAsciiAlnum(name.front()))
+     {
+         return false;
+     }
+-    return std::all_of(branch.begin() + 1, branch.end(), [](char value) {
++    return std::all_of(name.begin() + 1, name.end(), [](char value) {
+         return isAsciiAlnum(value) || value == '.' || value == '_' ||
+                value == '-';
+     });
+ }
+ 
++} // namespace
++
++bool isValidBranch(std::string_view branch) noexcept
++{
++    return branch.empty() || isValidName(branch);
++}
++
++bool isValidRemoteName(std::string_view remote) noexcept
++{
++    return isValidName(remote);
++}
++
+ bool isValidCommit(std::string_view commit) noexcept
+ {
+     if (commit.empty())
+@@ -130,6 +136,57 @@ uint8_t progressFor(DeploymentState state) noexcept
+     return 0;
+ }
+ 
++std::string selectBranch(std::string_view requested,
++                         std::string_view configuredDefault)
++{
++    if (requested.empty())
++    {
++        return std::string(configuredDefault);
++    }
++    return std::string(requested);
++}
++
++std::string selectCommit(std::string_view requested,
++                         std::string_view branchTip)
++{
++    if (requested.empty())
++    {
++        return std::string(branchTip);
++    }
++    return std::string(requested);
++}
++
++OstreeConfig resolveOstreeConfig(std::string_view remoteEnv,
++                                 std::string_view branchEnv,
++                                 std::string_view fallbackRemote,
++                                 std::string_view fallbackBranch)
++{
++    OstreeConfig config;
++    if (!remoteEnv.empty() && isValidRemoteName(remoteEnv))
++    {
++        config.remote = std::string(remoteEnv);
++    }
++    else
++    {
++        config.remote = std::string(fallbackRemote);
++    }
++    if (!branchEnv.empty() && isValidBranch(branchEnv))
++    {
++        config.branch = std::string(branchEnv);
++    }
++    else
++    {
++        config.branch = std::string(fallbackBranch);
++    }
++    return config;
++}
++
++bool isSameCommit(std::string_view resolved,
++                  std::string_view running) noexcept
++{
++    return !resolved.empty() && resolved == running;
++}
++
+ } // namespace ostree
+ } // namespace software
+ } // namespace phosphor
+diff --git a/ostree_state.hpp b/ostree_state.hpp
+index 4b5242d..a5315e9 100644
+--- a/ostree_state.hpp
++++ b/ostree_state.hpp
+@@ -33,6 +33,15 @@ enum class RequestValidation
+     invalidCommit,
+ };
+ 
++/** @struct OstreeConfig
++ *  @brief Runtime-resolved OSTree remote and default branch.
++ */
++struct OstreeConfig
++{
++    std::string remote;
++    std::string branch;
++};
++
+ /** @enum DeploymentState
+  *  @brief Internal OSTree deployment state.
+  */
+@@ -54,6 +63,27 @@ enum class DeploymentState
+  */
+ bool isValidBranch(std::string_view branch) noexcept;
+ 
++/** @brief Check whether an OSTree remote name is valid.
++ *
++ *  @param[in] remote - Remote name; must be non-empty and match
++ *          [A-Za-z0-9][A-Za-z0-9._-]*.
++ *  @return True when the remote name is safe to use.
++ */
++bool isValidRemoteName(std::string_view remote) noexcept;
++
++/** @brief Resolve runtime config from environment overrides and defaults.
++ *
++ *  @param[in] remoteEnv - PHOSPHOR_OSTREE_REMOTE value, empty if unset.
++ *  @param[in] branchEnv - PHOSPHOR_OSTREE_BRANCH value, empty if unset.
++ *  @param[in] fallbackRemote - Compile-time remote default.
++ *  @param[in] fallbackBranch - Compile-time branch default.
++ *  @return Valid overrides where present, otherwise the compile defaults.
++ */
++OstreeConfig resolveOstreeConfig(std::string_view remoteEnv,
++                                 std::string_view branchEnv,
++                                 std::string_view fallbackRemote,
++                                 std::string_view fallbackBranch);
++
+ /** @brief Check whether a commit override is valid.
+  *
+  *  @param[in] commit - Commit id; empty selects the branch tip.
+diff --git a/xyz.openbmc_project.Software.Ostree.service.in b/xyz.openbmc_project.Software.Ostree.service.in
+index ba8982b..eec8450 100644
+--- a/xyz.openbmc_project.Software.Ostree.service.in
++++ b/xyz.openbmc_project.Software.Ostree.service.in
+@@ -2,6 +2,7 @@
+ Description=Phosphor Redfish OSTree Update Manager
+ 
+ [Service]
++EnvironmentFile=-/etc/default/phosphor-ostree
+ ExecStart=/usr/bin/phosphor-redfish-ostree
+ Restart=always
+ Type=dbus
+-- 
+2.34.1
+

@@ -1,0 +1,662 @@
+From 003df1ecc07a628a95ea7f7b8a5627967251e727 Mon Sep 17 00:00:00 2001
+From: "po.cheng" <po.cheng@adlinktech.com>
+Date: Wed, 16 Dec 2026 15:54:20 +0800
+Subject: [PATCH 3/9] redfish-ostree: Add ostree command helper
+
+- Add fork/exec argv runner (sync and async) without shell use.
+- Add admin status, remote refs, boot env parsers and fw_setenv arming.
+- Add parser and runner unit tests.
+
+Assisted-by: ds41-flash_kvmhost via omp coding agent
+Signed-off-by: po.cheng <po.cheng@adlinktech.com>
+---
+ ostree_cmd.cpp        | 414 ++++++++++++++++++++++++++++++++++++++++++
+ ostree_cmd.hpp        | 120 ++++++++++++
+ test/ostree_utest.cpp |  87 +++++++++
+ 3 files changed, 621 insertions(+)
+ create mode 100644 ostree_cmd.cpp
+ create mode 100644 ostree_cmd.hpp
+ create mode 100644 test/ostree_utest.cpp
+
+diff --git a/ostree_cmd.cpp b/ostree_cmd.cpp
+new file mode 100644
+index 0000000..ecdf78e
+--- /dev/null
++++ b/ostree_cmd.cpp
+@@ -0,0 +1,414 @@
++#include "ostree_cmd.hpp"
++
++#include "ostree_state.hpp"
++
++#include <boost/asio/post.hpp>
++
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <array>
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace phosphor
++{
++namespace software
++{
++namespace ostree
++{
++
++namespace
++{
++
++std::vector<std::string_view> splitLines(std::string_view text)
++{
++    std::vector<std::string_view> lines;
++    size_t start = 0;
++    while (start <= text.size())
++    {
++        const size_t end = text.find('\n', start);
++        if (end == std::string_view::npos)
++        {
++            lines.emplace_back(text.substr(start));
++            break;
++        }
++        lines.emplace_back(text.substr(start, end - start));
++        start = end + 1;
++    }
++    return lines;
++}
++
++std::string_view trim(std::string_view value)
++{
++    while (!value.empty() &&
++           (value.front() == ' ' || value.front() == '\t' ||
++            value.front() == '\r'))
++    {
++        value.remove_prefix(1);
++    }
++    while (!value.empty() &&
++           (value.back() == ' ' || value.back() == '\t' ||
++            value.back() == '\r'))
++    {
++        value.remove_suffix(1);
++    }
++    return value;
++}
++
++std::vector<std::string_view> splitTokens(std::string_view value)
++{
++    std::vector<std::string_view> tokens;
++    size_t index = 0;
++    while (index < value.size())
++    {
++        while (index < value.size() &&
++               (value[index] == ' ' || value[index] == '\t'))
++        {
++            ++index;
++        }
++        if (index >= value.size())
++        {
++            break;
++        }
++        const size_t start = index;
++        while (index < value.size() && value[index] != ' ' &&
++               value[index] != '\t')
++        {
++            ++index;
++        }
++        tokens.emplace_back(value.substr(start, index - start));
++    }
++    return tokens;
++}
++
++bool isHexCommit(std::string_view value)
++{
++    return !value.empty() && isValidCommit(value);
++}
++
++bool refMatchesBranch(std::string_view ref, std::string_view branch)
++{
++    const size_t colon = ref.find(':');
++    if (colon != std::string_view::npos)
++    {
++        ref = ref.substr(colon + 1);
++    }
++    if (ref == branch)
++    {
++        return true;
++    }
++    return ref.size() > branch.size() + 1 && ref.ends_with(branch) &&
++           ref[ref.size() - branch.size() - 1] == '/';
++}
++
++} // namespace
++
++OstreeCmd::OstreeCmd(std::string remote, boost::asio::io_context& io) :
++    remote(std::move(remote)), io(io)
++{}
++
++CommandResult OstreeCmd::runSync(const std::vector<std::string>& argv)
++{
++    if (argv.empty())
++    {
++        return {.rc = -1, .output = {}};
++    }
++
++    std::array<int, 2> pipeFds{-1, -1};
++    if (pipe(pipeFds.data()) != 0)
++    {
++        return {.rc = -1, .output = {}};
++    }
++
++    std::vector<std::string> argStorage = argv;
++    std::vector<char*> args;
++    args.reserve(argStorage.size() + 1);
++    for (auto& arg : argStorage)
++    {
++        args.push_back(arg.data());
++    }
++    args.push_back(nullptr);
++
++    const pid_t pid = fork();
++    if (pid < 0)
++    {
++        close(pipeFds[0]);
++        close(pipeFds[1]);
++        return {.rc = -1, .output = {}};
++    }
++
++    if (pid == 0)
++    {
++        close(pipeFds[0]);
++        if (dup2(pipeFds[1], STDOUT_FILENO) < 0 ||
++            dup2(pipeFds[1], STDERR_FILENO) < 0)
++        {
++            _exit(127);
++        }
++        close(pipeFds[1]);
++        execvp(args[0], args.data());
++        _exit(127);
++    }
++
++    close(pipeFds[1]);
++
++    std::string output;
++    std::array<char, 4096> buffer{};
++    for (;;)
++    {
++        const ssize_t count = read(pipeFds[0], buffer.data(), buffer.size());
++        if (count > 0)
++        {
++            output.append(buffer.data(), static_cast<size_t>(count));
++            continue;
++        }
++        if (count < 0 && errno == EINTR)
++        {
++            continue;
++        }
++        break;
++    }
++    close(pipeFds[0]);
++
++    int status = 0;
++    while (waitpid(pid, &status, 0) < 0)
++    {
++        if (errno != EINTR)
++        {
++            return {.rc = -1, .output = std::move(output)};
++        }
++    }
++
++    int rc = -1;
++    if (WIFEXITED(status))
++    {
++        rc = WEXITSTATUS(status);
++    }
++    else if (WIFSIGNALED(status))
++    {
++        rc = 128 + WTERMSIG(status);
++    }
++    return {.rc = rc, .output = std::move(output)};
++}
++
++void OstreeCmd::run(std::vector<std::string> argv, CommandCallback onDone)
++{
++    std::thread(
++        [this, argv = std::move(argv), onDone = std::move(onDone)]() mutable {
++            CommandResult result = runSync(argv);
++            boost::asio::post(
++                io,
++                [onDone = std::move(onDone),
++                 result = std::move(result)]() mutable {
++                    if (onDone)
++                    {
++                        onDone(std::move(result));
++                    }
++                });
++        })
++        .detach();
++}
++
++AdminStatusResult OstreeCmd::adminStatus() const
++{
++    const CommandResult result =
++        runSync({"ostree", "admin", "status"});
++    return {.rc = result.rc, .status = parseAdminStatus(result.output)};
++}
++
++BootEnvResult OstreeCmd::readBootEnv() const
++{
++    const CommandResult result =
++        runSync({"/sbin/fw_printenv", "upgrade_available", "bootcount"});
++    return {.rc = result.rc, .state = parseBootEnv(result.output)};
++}
++
++CommandResult OstreeCmd::armBootEnv() const
++{
++    CommandResult first =
++        runSync({"/sbin/fw_setenv", "upgrade_available", "1"});
++    if (first.rc != 0)
++    {
++        return first;
++    }
++
++    CommandResult second =
++        runSync({"/sbin/fw_setenv", "bootcount", "0"});
++    second.output = first.output + second.output;
++    return second;
++}
++
++void OstreeCmd::resolveTarget(const std::string& branch,
++                              const std::string& commit,
++                              TargetCallback onDone)
++{
++    if (!commit.empty())
++    {
++        run({"ostree", "pull", "--commit-metadata-only", remote, commit},
++            [onDone = std::move(onDone),
++             commit](CommandResult result) mutable {
++                if (result.rc != 0)
++                {
++                    onDone(std::move(result), {});
++                    return;
++                }
++                onDone(std::move(result), commit);
++            });
++        return;
++    }
++
++    run({"ostree", "remote", "refs", remote},
++        [onDone = std::move(onDone), branch](CommandResult result) mutable {
++            std::string tip =
++                parseRemoteBranchTip(result.output, branch);
++            if (result.rc == 0 && tip.empty())
++            {
++                result.rc = 1;
++            }
++            onDone(std::move(result), std::move(tip));
++        });
++}
++
++void OstreeCmd::pull(const std::string& commitOrRef, CommandCallback onDone)
++{
++    run({"ostree", "pull", remote, commitOrRef}, std::move(onDone));
++}
++
++void OstreeCmd::deploy(CommandCallback onDone)
++{
++    run({"ostree", "admin", "upgrade", "--deploy-only"}, std::move(onDone));
++}
++
++AdminStatus OstreeCmd::parseAdminStatus(std::string_view output)
++{
++    AdminStatus status;
++    for (std::string_view rawLine : splitLines(output))
++    {
++        while (!rawLine.empty() &&
++               (rawLine.back() == '\r' || rawLine.back() == ' ' ||
++                rawLine.back() == '\t'))
++        {
++            rawLine.remove_suffix(1);
++        }
++        if (rawLine.empty())
++        {
++            continue;
++        }
++
++        const bool isBooted = rawLine.front() == '*';
++        if (rawLine.front() != '*' && rawLine.front() != ' ')
++        {
++            continue;
++        }
++        const std::string_view line = rawLine.substr(1);
++        const std::vector<std::string_view> tokens =
++            splitTokens(trim(line));
++        if (tokens.size() < 2)
++        {
++            continue;
++        }
++
++        const std::string_view commitSerial = tokens[1];
++        const size_t dot = commitSerial.rfind('.');
++        if (dot == std::string_view::npos)
++        {
++            continue;
++        }
++        const std::string_view commit = commitSerial.substr(0, dot);
++        const std::string_view serial = commitSerial.substr(dot + 1);
++        if (!isHexCommit(commit) || serial.empty())
++        {
++            continue;
++        }
++        bool serialIsDigits = true;
++        for (const char value : serial)
++        {
++            if (value < '0' || value > '9')
++            {
++                serialIsDigits = false;
++                break;
++            }
++        }
++        if (!serialIsDigits)
++        {
++            continue;
++        }
++
++        if (isBooted)
++        {
++            status.runningCommit = std::string(commit);
++            continue;
++        }
++        if (line.find("(staged)") != std::string_view::npos ||
++            line.find("(pending)") != std::string_view::npos)
++        {
++            status.pendingCommit = std::string(commit);
++        }
++    }
++    return status;
++}
++
++std::string OstreeCmd::parseRemoteBranchTip(std::string_view output,
++                                            std::string_view branch)
++{
++    for (std::string_view line : splitLines(output))
++    {
++        const std::vector<std::string_view> tokens =
++            splitTokens(trim(line));
++        std::string_view commit;
++        bool matches = false;
++        for (const std::string_view token : tokens)
++        {
++            if (isHexCommit(token))
++            {
++                commit = token;
++            }
++            else if (refMatchesBranch(token, branch))
++            {
++                matches = true;
++            }
++        }
++        if (!commit.empty() && matches)
++        {
++            return std::string(commit);
++        }
++    }
++    return {};
++}
++
++BootEnvState OstreeCmd::parseBootEnv(std::string_view output)
++{
++    BootEnvState state;
++    for (std::string_view line : splitLines(output))
++    {
++        line = trim(line);
++        const size_t equals = line.find('=');
++        if (equals == std::string_view::npos)
++        {
++            continue;
++        }
++        const std::string_view key = trim(line.substr(0, equals));
++        const std::string_view value = trim(line.substr(equals + 1));
++        if (key == "upgrade_available")
++        {
++            state.upgradeAvailable = value == "1";
++        }
++        else if (key == "bootcount")
++        {
++            state.bootCount = std::string(value);
++        }
++    }
++    return state;
++}
++
++} // namespace ostree
++} // namespace software
++} // namespace phosphor
+diff --git a/ostree_cmd.hpp b/ostree_cmd.hpp
+new file mode 100644
+index 0000000..bf43d7b
+--- /dev/null
++++ b/ostree_cmd.hpp
+@@ -0,0 +1,120 @@
++#pragma once
++
++#include <boost/asio/io_context.hpp>
++
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace phosphor
++{
++namespace software
++{
++namespace ostree
++{
++
++/** @struct CommandResult
++ *  @brief Exit code and merged output of a command.
++ */
++struct CommandResult
++{
++    int rc = -1;
++    std::string output;
++};
++
++/** @struct AdminStatus
++ *  @brief Running and pending commits parsed from ostree admin status.
++ */
++struct AdminStatus
++{
++    std::string runningCommit;
++    std::string pendingCommit;
++};
++
++/** @struct AdminStatusResult
++ *  @brief Command result plus parsed deployment status.
++ */
++struct AdminStatusResult
++{
++    int rc = -1;
++    AdminStatus status;
++};
++
++/** @struct BootEnvState
++ *  @brief U-Boot arming variables used for rollback protection.
++ */
++struct BootEnvState
++{
++    bool upgradeAvailable = false;
++    std::string bootCount;
++};
++
++/** @struct BootEnvResult
++ *  @brief Command result plus parsed boot environment.
++ */
++struct BootEnvResult
++{
++    int rc = -1;
++    BootEnvState state;
++};
++
++using CommandCallback = std::function<void(CommandResult)>;
++using TargetCallback = std::function<void(CommandResult, std::string)>;
++
++/** @class OstreeCmd
++ *  @brief Wrapper around the ostree and fw_setenv command line tools.
++ */
++class OstreeCmd
++{
++  public:
++    /** @brief Constructs OstreeCmd.
++     *
++     *  @param[in] remote - Configured OSTree remote name.
++     *  @param[in] io     - io_context used to post async completions.
++     */
++    OstreeCmd(std::string remote, boost::asio::io_context& io);
++
++    /** @brief Run a command synchronously without a shell. */
++    static CommandResult runSync(const std::vector<std::string>& argv);
++
++    /** @brief Run a command in a worker thread and post the callback. */
++    void run(std::vector<std::string> argv, CommandCallback onDone);
++
++    /** @brief Read running and pending deployments. */
++    AdminStatusResult adminStatus() const;
++
++    /** @brief Read U-Boot upgrade_available and bootcount. */
++    BootEnvResult readBootEnv() const;
++
++    /** @brief Arm bootlimit tracking for the staged deployment. */
++    CommandResult armBootEnv() const;
++
++    /** @brief Resolve branch tip or verify a pinned commit. */
++    void resolveTarget(const std::string& branch, const std::string& commit,
++                       TargetCallback onDone);
++
++    /** @brief Pull the resolved commit/ref from the configured remote. */
++    void pull(const std::string& commitOrRef, CommandCallback onDone);
++
++    /** @brief Deploy the pulled commit offline. */
++    void deploy(CommandCallback onDone);
++
++    /** @brief Parse ostree admin status output. */
++    static AdminStatus parseAdminStatus(std::string_view output);
++
++    /** @brief Parse ostree remote refs output for a branch tip. */
++    static std::string parseRemoteBranchTip(std::string_view output,
++                                            std::string_view branch);
++
++    /** @brief Parse fw_printenv output. */
++    static BootEnvState parseBootEnv(std::string_view output);
++
++  private:
++    std::string remote;
++    boost::asio::io_context& io;
++};
++
++} // namespace ostree
++} // namespace software
++} // namespace phosphor
+diff --git a/test/ostree_utest.cpp b/test/ostree_utest.cpp
+new file mode 100644
+index 0000000..1dde0ed
+--- /dev/null
++++ b/test/ostree_utest.cpp
+@@ -0,0 +1,87 @@
++#include "ostree_cmd.hpp"
++#include "ostree_state.hpp"
++
++#include <gtest/gtest.h>
++
++#include <string>
++
++using namespace phosphor::software::ostree;
++
++namespace
++{
++
++constexpr std::string_view commitA =
++    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
++constexpr std::string_view commitB =
++    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
++
++} // namespace
++
++TEST(OstreeCmd, ParseAdminStatus)
++{
++    const std::string status =
++        "* lec-imx95-base " + std::string(commitA) + ".0\n"
++        "    Version: running\n"
++        "    origin refspec: adlink:lec-imx95-base\n"
++        "  lec-imx95-base " + std::string(commitB) + ".0 (staged)\n"
++        "    Version: staged\n";
++
++    const AdminStatus parsed = OstreeCmd::parseAdminStatus(status);
++    EXPECT_EQ(parsed.runningCommit, commitA);
++    EXPECT_EQ(parsed.pendingCommit, commitB);
++}
++
++TEST(OstreeCmd, ParseAdminStatusIgnoresRollback)
++{
++    const std::string status =
++        "* lec-imx95-base " + std::string(commitA) + ".0\n"
++        "  lec-imx95-base " + std::string(commitB) + ".0 (rollback)\n";
++
++    const AdminStatus parsed = OstreeCmd::parseAdminStatus(status);
++    EXPECT_EQ(parsed.runningCommit, commitA);
++    EXPECT_TRUE(parsed.pendingCommit.empty());
++}
++
++TEST(OstreeCmd, ParseRemoteBranchTip)
++{
++    const std::string refs =
++        "refs/heads/other " + std::string(commitB) + "\n"
++        "refs/heads/lec-imx95-base " + std::string(commitA) + "\n";
++
++    EXPECT_EQ(OstreeCmd::parseRemoteBranchTip(refs, "lec-imx95-base"),
++              commitA);
++    EXPECT_TRUE(OstreeCmd::parseRemoteBranchTip(refs, "missing").empty());
++}
++
++TEST(OstreeCmd, ParseBootEnv)
++{
++    BootEnvState state =
++        OstreeCmd::parseBootEnv("upgrade_available=1\nbootcount=0\n");
++    EXPECT_TRUE(state.upgradeAvailable);
++    EXPECT_EQ(state.bootCount, "0");
++
++    state = OstreeCmd::parseBootEnv("upgrade_available=0\r\nbootcount=3\r\n");
++    EXPECT_FALSE(state.upgradeAvailable);
++    EXPECT_EQ(state.bootCount, "3");
++}
++
++TEST(OstreeCmd, RunSyncCapturesOutput)
++{
++    const CommandResult result = OstreeCmd::runSync({"/bin/echo", "hello"});
++    EXPECT_EQ(result.rc, 0);
++    EXPECT_EQ(result.output, "hello\n");
++}
++
++TEST(OstreeCmd, RunSyncReportsFailure)
++{
++    const CommandResult result = OstreeCmd::runSync({"/bin/false"});
++    EXPECT_NE(result.rc, 0);
++}
++
++TEST(OstreeCmd, RunSyncDoesNotUseShell)
++{
++    const CommandResult result =
++        OstreeCmd::runSync({"/bin/echo", "a; echo injected"});
++    EXPECT_EQ(result.rc, 0);
++    EXPECT_EQ(result.output, "a; echo injected\n");
++}
+-- 
+2.34.1
+
